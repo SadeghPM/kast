@@ -152,7 +152,8 @@
         lastFocus: null,
         secretVisible: false,
         appToDelete: null,
-        renderFrame: null
+        renderFrame: null,
+        nextEventId: 1
     };
 
     /* ============================================================
@@ -1307,8 +1308,14 @@
             event: event.event || '',
             channel: event.channel || '',
             socket_id: event.socket_id || '',
+        const normalized = {
+            id: state.nextEventId++,
+            type: event.type || 'info',
             data: event.data == null ? '' : String(event.data),
-            time: event.time || new Date().toISOString()
+            time: event.time || new Date().toISOString(),
+            channel: event.channel || '',
+            socket_id: event.socket_id || '',
+            event: event.event || ''
         };
 
         if (state.paused) {
@@ -1336,6 +1343,10 @@
     }
 
     function resetEventStream() {
+        if (state.renderFrame != null) {
+            window.cancelAnimationFrame(state.renderFrame);
+            state.renderFrame = null;
+        }
         state.events = [];
         state.pausedBuffer = [];
         state.paused = false;
@@ -1464,6 +1475,10 @@
 
         const stream = eventLog.closest('.event-stream');
         const wasNearTop = stream ? stream.scrollTop < 40 : true;
+        const openIds = new Set();
+        eventLog.querySelectorAll('.event-payload[open]').forEach((el) => {
+            if (el.dataset.eventId) openIds.add(el.dataset.eventId);
+        });
 
         const rows = filtered.map((event) => {
             const time = formatEventTime(event.time);
@@ -1479,8 +1494,9 @@
                 meta += `<span class="event-chip"><span class="chip-key">socket</span>${escapeHtml(event.socket_id)}</span>`;
             }
 
+            const openAttr = openIds.has(String(event.id)) ? ' open' : '';
             const payloadMarkup = payload
-                ? `<details class="event-payload">
+                ? `<details class="event-payload" data-event-id="${event.id}"${openAttr}>
                         <summary>Payload</summary>
                         <pre>${escapeHtml(payload)}</pre>
                    </details>`
@@ -1516,12 +1532,15 @@
                 state.pausedBuffer = [];
                 renderEvents();
                 toast(`Resumed · ${buffered} buffered event${buffered === 1 ? '' : 's'}`, 'info');
+            } else if (state.events.length === 0) {
+                renderEvents();
             }
 
             updatePauseUI();
         } else {
             state.paused = true;
             updatePauseUI();
+            if (state.events.length === 0) renderEvents();
         }
     });
 

@@ -11,10 +11,6 @@
   <a href="https://github.com/SadeghPM/pusher-server-go/blob/main/LICENSE"><img src="https://img.shields.io/github/license/SadeghPM/pusher-server-go?style=flat-square&color=FF2D20" alt="License"></a>
 </p>
 
-<p align="center">
-  <img src="screenshot/screenshot.png" alt="Pusher Server Go Dashboard" width="800">
-</p>
-
 ---
 
 ## About Pusher Server Go
@@ -111,10 +107,8 @@ The image reads `/app/config.yaml`. Keep the mounted file writable: the dashboar
 
 ## Web Interface
 
-The dashboard port serves both the project landing page and the admin control room.
+The dashboard port serves the admin control room at `http://localhost:5174/` (and `/admin`).
 
-- **Home**: `http://localhost:5174/`
-- **Admin**: `http://localhost:5174/admin`
 - **Authentication**: Secured using the `admin_token` configured in `config.yaml`. The token is stored in the browser after sign-in and sent only in an `Authorization: Bearer` header — it is never accepted via `?token=`. Repeated failures from one IP are rate-limited, including Bearer-authenticated `/ws` attempts. The debug console uses short-lived, single-use tickets so the token never appears in URLs or access logs. If the dashboard is behind a reverse proxy, configure `trusted_proxies` so rate limiting uses the forwarded client IP.
 
 With the control room, you can:

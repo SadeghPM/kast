@@ -134,19 +134,18 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		return
 	}
 
-	// 3. Broadcast to WebSockets
-	appHub := a.globalHub.GetOrCreateAppHub(appID)
-
-	// Construct the WebSocket event message.
 	escapedData, err := json.Marshal(payload.Data)
 	if err != nil {
 		http.Error(w, "Invalid data", http.StatusBadRequest)
 		return
 	}
 
-	for _, channel := range channels {
-		message := core.MarshalEvent(payload.Name, channel, escapedData, "")
-		appHub.BroadcastToChannel(channel, message, payload.SocketID)
+	if a.globalHub.HasAppHub(appID) {
+		appHub := a.globalHub.GetOrCreateAppHub(appID)
+		for _, channel := range channels {
+			message := core.MarshalEvent(payload.Name, channel, escapedData, "")
+			appHub.BroadcastToChannel(channel, message, payload.SocketID)
+		}
 	}
 
 	metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()

@@ -224,7 +224,7 @@ func TestHubCloseFlushesCleanupWebhooksBeforeStoppingQueue(t *testing.T) {
 	hub.Close()
 
 	got := dispatcher.eventNames()
-	want := []string{"channel_occupied", "member_removed", "channel_vacated"}
+	want := []string{"channel_occupied", "member_added", "member_removed", "channel_vacated"}
 	if len(got) != len(want) {
 		t.Fatalf("Dispatched webhooks = %v, want %v", got, want)
 	}

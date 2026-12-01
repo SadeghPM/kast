@@ -32,7 +32,7 @@ var blockedNetworks = mustParseCIDRs([]string{
 	"240.0.0.0/4",
 	"255.255.255.255/32",
 	// IPv6
-	"::/128",
+	"::/96",
 	"::1/128",
 	// IPv4-mapped addresses are normalized with To4() and matched against
 	// the IPv4 ranges above; listing ::ffff:0:0/96 here would match every
@@ -41,8 +41,10 @@ var blockedNetworks = mustParseCIDRs([]string{
 	"64:ff9b:1::/48",
 	"100::/64",
 	"2001:db8::/32",
+	"2002::/16",
 	"fc00::/7",
 	"fe80::/10",
+	"fec0::/10",
 	"ff00::/8",
 })
 

@@ -166,12 +166,25 @@ if [ "${WRITE_CONFIG}" -eq 1 ]; then
   DASHBOARD_PORT="$(read_port "Dashboard" "5174")"
   echo -e "${GREEN}Using dashboard port ${DASHBOARD_PORT}.${NC}"
 
+  valid_host_url() {
+    local url=$1
+    local port_part
+    if [[ "${url}" =~ ^https?://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:([0-9]{1,5}))?$ ]]; then
+      port_part="${BASH_REMATCH[3]:-}"
+      if [ -n "${port_part}" ] && { [ "${port_part}" -lt 1 ] || [ "${port_part}" -gt 65535 ]; }; then
+        return 1
+      fi
+      return 0
+    fi
+    return 1
+  }
+
   echo ""
   echo -e "${CYAN}${BOLD}[?] Enter public Pusher URL for third-party apps [http://localhost:${PORT}]:${NC} "
   read -r -u "${PROMPT_FD}" INPUT_HOST
   HOST="${INPUT_HOST:-http://localhost:${PORT}}"
   HOST="${HOST%/}"
-  while ! [[ "${HOST}" =~ ^https?://[A-Za-z0-9._-]+(:[0-9]{1,5})?$ ]]; do
+  while ! valid_host_url "${HOST}"; do
     echo -e "${RED}Enter a full http(s) URL with no path, e.g. https://pusher.example.com.${NC}" >&2
     echo -e "${CYAN}${BOLD}[?] Public Pusher URL:${NC} "
     read -r -u "${PROMPT_FD}" HOST
@@ -194,6 +207,7 @@ if [ "${WRITE_CONFIG}" -eq 1 ]; then
   ADMIN_TOKEN="$(random_hex 24)"
 
   CONFIG_TMP="$(mktemp "${INSTALL_DIR}/.config.yaml.XXXXXX")"
+  trap 'rm -f "${CONFIG_TMP:-}"' EXIT
   cat <<YAMLEOF >"${CONFIG_TMP}"
 port: "${PORT}"
 metrics_port: "${METRICS_PORT}"
@@ -207,6 +221,7 @@ apps:
 YAMLEOF
   chmod 600 "${CONFIG_TMP}"
   mv "${CONFIG_TMP}" "${CONFIG_FILE}"
+  trap - EXIT
 
   echo -e "${GREEN}Configuration saved to ${CONFIG_FILE}${NC}"
 else
@@ -250,6 +265,7 @@ trap - EXIT
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}.service"
 systemctl restart "${SERVICE_NAME}.service"
+sleep 1
 
 if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
   echo -e "${GREEN}Service ${SERVICE_NAME} is running.${NC}"
@@ -258,13 +274,22 @@ else
   exit 1
 fi
 
-# 9. Open firewall ports
-APP_PORT="$(awk -F': *' '/^port:/ {gsub(/"/, "", $2); print $2; exit}' "${CONFIG_FILE}")"
-APP_METRICS_PORT="$(awk -F': *' '/^metrics_port:/ {gsub(/"/, "", $2); print $2; exit}' "${CONFIG_FILE}")"
-APP_DASHBOARD_PORT="$(awk -F': *' '/^dashboard_port:/ {gsub(/"/, "", $2); print $2; exit}' "${CONFIG_FILE}")"
-APP_PORT="${APP_PORT:-6001}"
-APP_METRICS_PORT="${APP_METRICS_PORT:-9601}"
-APP_DASHBOARD_PORT="${APP_DASHBOARD_PORT:-5174}"
+read_yaml_port() {
+  local key=$1 default=$2 val
+  val="$(awk -F': *' -v k="${key}" '$1 ~ "^" k "$" {
+    v = $2
+    sub(/[[:space:]]*#.*/, "", v)
+    gsub(/^[\"\x27]|[\"\x27]$/, "", v)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    print v
+    exit
+  }' "${CONFIG_FILE}")"
+  printf '%s' "${val:-${default}}"
+}
+
+APP_PORT="$(read_yaml_port "port" "6001")"
+APP_METRICS_PORT="$(read_yaml_port "metrics_port" "9601")"
+APP_DASHBOARD_PORT="$(read_yaml_port "dashboard_port" "5174")"
 
 open_firewall_ports() {
   # Only the Pusher endpoint is public. The dashboard is authenticated but
@@ -283,8 +308,10 @@ open_firewall_ports() {
     return 0
   elif command -v iptables >/dev/null 2>&1; then
     echo -e "${YELLOW}Opening the Pusher port via iptables...${NC}"
-    iptables -I INPUT -p tcp --dport "${APP_PORT}" -j ACCEPT
-    if command -v iptables-save >/dev/null 2>&1; then
+    if ! iptables -C INPUT -p tcp --dport "${APP_PORT}" -j ACCEPT 2>/dev/null; then
+      iptables -I INPUT -p tcp --dport "${APP_PORT}" -j ACCEPT
+    fi
+    if [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then
       iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
     fi
     echo -e "${GREEN}Opened port ${APP_PORT} via iptables.${NC}"
@@ -300,8 +327,5 @@ else
   echo -e "${YELLOW}No active firewall detected. Skipping port configuration.${NC}"
 fi
 
-DASHBOARD_DISPLAY_PORT="$(awk -F': *' '/^dashboard_port:/ {gsub(/"/, "", $2); print $2; exit}' "${CONFIG_FILE}")"
-DASHBOARD_DISPLAY_PORT="${DASHBOARD_DISPLAY_PORT:-5174}"
-
 echo -e "${GREEN}Installation complete.${NC}"
-echo -e "Dashboard: http://localhost:${DASHBOARD_DISPLAY_PORT}/ (admin token is in ${CONFIG_FILE})"
+echo -e "Dashboard: http://localhost:${APP_DASHBOARD_PORT}/ (admin token is in ${CONFIG_FILE})"

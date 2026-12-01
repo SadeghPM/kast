@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -126,11 +127,14 @@ func (c *Config) IsTrustedProxy(ip net.IP) bool {
 }
 
 type Manager struct {
-	mu        sync.RWMutex
-	filename  string
-	config    *Config
-	appsByID  map[string]*AppConfig
-	appsByKey map[string]*AppConfig
+	writeMu         sync.Mutex
+	mu              sync.RWMutex
+	filename        string
+	config          *Config
+	appsByID        map[string]*AppConfig
+	appsByKey       map[string]*AppConfig
+	lastWrittenHash [32]byte
+	hasWrittenHash  bool
 }
 
 func NewManager(filename string) (*Manager, error) {
@@ -243,10 +247,10 @@ func validateConfig(cfg *Config) error {
 		if err := ValidateWebhookURLs(app.Webhooks); err != nil {
 			return fmt.Errorf("app %q: %w", app.AppID, err)
 		}
-		if app.AppKey == "" {
+		if strings.TrimSpace(app.AppKey) == "" {
 			return fmt.Errorf("app %q: app_key is required", app.AppID)
 		}
-		if app.AppSecret == "" {
+		if strings.TrimSpace(app.AppSecret) == "" {
 			return fmt.Errorf("app %q: app_secret is required", app.AppID)
 		}
 		if _, exists := seenIDs[app.AppID]; exists {
@@ -275,14 +279,7 @@ func (m *Manager) buildMaps() {
 	m.appsByKey = appsByKey
 }
 
-// loadConfigFile reads, parses, normalizes and validates the config file
-// without publishing it.
-func (m *Manager) loadConfigFile() (*Config, error) {
-	data, err := os.ReadFile(m.filename)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read config file %q: %w", m.filename, err)
-	}
-
+func (m *Manager) loadConfigBytes(data []byte) (*Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config file %q: %w", m.filename, err)
@@ -321,7 +318,18 @@ func (m *Manager) Reload() error {
 // removed or rotated tenants while the old config is still visible to the
 // webhook dispatcher.
 func (m *Manager) ReloadWithHook(beforeApply func(previous, next []AppConfig)) error {
-	cfg, err := m.loadConfigFile()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	data, err := os.ReadFile(m.filename)
+	if err != nil {
+		return fmt.Errorf("failed to read config file %q: %w", m.filename, err)
+	}
+	if m.hasWrittenHash && sha256.Sum256(data) == m.lastWrittenHash {
+		return nil
+	}
+
+	cfg, err := m.loadConfigBytes(data)
 	if err != nil {
 		return err
 	}
@@ -372,21 +380,15 @@ func (m *Manager) GetAppByKey(appKey string) *AppConfig {
 // and persists the updated configuration to disk.
 // If AppKey or AppSecret are empty, they will be auto-generated.
 func (m *Manager) AddApp(app AppConfig) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Validate app_id is provided
 	if app.AppID == "" {
 		return fmt.Errorf("%w: app_id is required", ErrAppInvalid)
 	}
 
-	// Validate slug format
 	if !IsValidSlug(app.AppID) {
 		return fmt.Errorf("%w: app_id must be a valid slug (lowercase letters, digits, hyphens, 2-64 chars, no leading/trailing hyphen)", ErrAppInvalid)
 	}
 
-	// Auto-generate app_key if not provided
-	if app.AppKey == "" {
+	if strings.TrimSpace(app.AppKey) == "" {
 		key, err := generateRandomHex(16)
 		if err != nil {
 			return fmt.Errorf("failed to generate app_key: %w", err)
@@ -394,8 +396,7 @@ func (m *Manager) AddApp(app AppConfig) error {
 		app.AppKey = key
 	}
 
-	// Auto-generate app_secret if not provided
-	if app.AppSecret == "" {
+	if strings.TrimSpace(app.AppSecret) == "" {
 		secret, err := generateRandomHex(24)
 		if err != nil {
 			return fmt.Errorf("failed to generate app_secret: %w", err)
@@ -403,13 +404,16 @@ func (m *Manager) AddApp(app AppConfig) error {
 		app.AppSecret = secret
 	}
 
-	// Normalize before validating so the stored URLs match what was checked.
 	app.Webhooks = normalizeStrings(app.Webhooks)
 
-	// Reject webhook URLs that could be used for SSRF (local/private targets).
 	if err := ValidateWebhookURLs(app.Webhooks); err != nil {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
+
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	// Check for duplicate app_id
 	if _, exists := m.appsByID[app.AppID]; exists {
@@ -440,21 +444,22 @@ func (m *Manager) AddApp(app AppConfig) error {
 
 // UpdateApp updates the mutable fields (AllowedOrigins, Webhooks) of an existing app.
 func (m *Manager) UpdateApp(appID string, allowedOrigins []string, webhooks []string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if appID == "" {
 		return fmt.Errorf("%w: app_id is required", ErrAppInvalid)
 	}
-	if m.config == nil {
-		return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
-	}
 
-	// The dashboard lets administrators edit webhooks, so they need the same
-	// SSRF checks as webhooks coming from the YAML config.
 	webhooks = normalizeStrings(webhooks)
 	if err := ValidateWebhookURLs(webhooks); err != nil {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
+	}
+
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.config == nil {
+		return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
 	}
 
 	next := cloneConfig(m.config)
@@ -483,6 +488,8 @@ func (m *Manager) UpdateApp(appID string, allowedOrigins []string, webhooks []st
 // DeleteApp removes an app from the configuration by its ID,
 // rebuilds the lookup maps, and persists the change to disk.
 func (m *Manager) DeleteApp(appID string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -548,6 +555,8 @@ func (m *Manager) saveConfigLocked(cfg *Config) error {
 		}
 		slog.Warn("Could not create a temporary config file; wrote config in place",
 			"filename", m.filename, "error", err)
+		m.lastWrittenHash = sha256.Sum256(data)
+		m.hasWrittenHash = true
 		return nil
 	}
 	tmpName := tmp.Name()
@@ -578,6 +587,8 @@ func (m *Manager) saveConfigLocked(cfg *Config) error {
 		slog.Warn("Config file could not be replaced atomically; wrote it in place",
 			"filename", m.filename, "error", err)
 	}
+	m.lastWrittenHash = sha256.Sum256(data)
+	m.hasWrittenHash = true
 	return nil
 }
 

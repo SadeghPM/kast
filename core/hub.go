@@ -172,7 +172,7 @@ func (h *AppHub) DispatchWebhook(events []WebhookEvent) {
 
 // RegisterClient adds client to the hub. It returns silently, closing the
 // connection, when the hub is already shutting down.
-func (h *AppHub) RegisterClient(client *Client) {
+func (h *AppHub) RegisterClient(client *Client) bool {
 	h.registerMu.Lock()
 	if h.closing {
 		h.registerMu.Unlock()
@@ -180,27 +180,25 @@ func (h *AppHub) RegisterClient(client *Client) {
 		if client.Conn != nil {
 			client.Conn.Close()
 		}
-		return
+		return false
 	}
 
 	h.mu.Lock()
 	if _, exists := h.clients[client.SocketID]; exists {
 		h.mu.Unlock()
 		h.registerMu.Unlock()
-		// The caller already started (or is about to start) this connection's
-		// pumps. Close its send channel so the write pump cannot leak waiting
-		// for messages from a client that was never registered.
 		client.CloseSend()
 		if client.Conn != nil {
 			client.Conn.Close()
 		}
-		return
+		return false
 	}
 	h.clients[client.SocketID] = client
 	metrics.ActiveConnections.WithLabelValues(h.appID).Inc()
-	h.mu.Unlock()
 	h.clientsWG.Add(1)
+	h.mu.Unlock()
 	h.registerMu.Unlock()
+	return true
 }
 
 func (h *AppHub) UnregisterClient(client *Client) {
@@ -347,27 +345,26 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 	subscribers := h.channels[channel]
 	existing, alreadySubscribed := subscribers[client]
 
-	// A client that re-subscribes with a different presence identity must
-	// release the old user before the cap is checked for the new one.
-	if member != nil && alreadySubscribed && existing != nil && existing.UserID != member.UserID {
-		if h.removePresenceUserLocked(channel, existing.UserID) {
-			h.broadcastMemberRemovedLocked(channel, existing.UserID)
-		}
-	}
-
 	if member != nil {
 		counts := h.presenceUsers[channel]
 		userExists := counts[member.UserID] > 0
-		// len(counts) is the number of distinct users; tabs for one user
-		// share a single budget slot.
-		if !userExists && len(counts) >= MaxPresenceMembersPerChannel {
-			return false, false
-		}
-		isNewUser = !userExists
-		// Re-subscribing the same client with the same user ID is not a new
-		// presence member, even when no other connection shares that ID.
 		if alreadySubscribed && existing != nil && existing.UserID == member.UserID {
 			isNewUser = false
+		} else {
+			effectiveUsers := len(counts)
+			if alreadySubscribed && existing != nil && counts[existing.UserID] == 1 {
+				effectiveUsers--
+			}
+			if !userExists && effectiveUsers >= MaxPresenceMembersPerChannel {
+				return false, false
+			}
+			isNewUser = !userExists
+		}
+	}
+
+	if member != nil && alreadySubscribed && existing != nil && existing.UserID != member.UserID {
+		if h.removePresenceUserLocked(channel, existing.UserID) {
+			h.broadcastMemberRemovedLocked(channel, existing.UserID)
 		}
 	}
 
@@ -399,6 +396,29 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 
 	if ack != nil {
 		ack(h.presenceMembersLocked(channel))
+	}
+	if member != nil && isNewUser {
+		userInfo := member.UserInfo
+		if len(userInfo) == 0 {
+			userInfo = json.RawMessage(`{}`)
+		}
+		memberAddedPayload := MarshalEvent(
+			"pusher_internal:member_added",
+			channel,
+			EncodeDataString(map[string]interface{}{
+				"user_id":   member.UserID,
+				"user_info": userInfo,
+			}),
+			"",
+		)
+		h.broadcastToChannelLocked(channel, memberAddedPayload, client.SocketID)
+		h.DispatchWebhook([]WebhookEvent{
+			{
+				Name:    "member_added",
+				Channel: channel,
+				UserID:  member.UserID,
+			},
+		})
 	}
 	return isNewUser, true
 }
@@ -458,18 +478,43 @@ func (h *AppHub) BroadcastToChannelAsync(channel string, message []byte, exclude
 	})
 }
 
+func (h *AppHub) broadcastToChannelLocked(channel string, message []byte, excludeSocketID string) {
+	subscribers, ok := h.channels[channel]
+	if !ok {
+		return
+	}
+	sent := false
+	for client := range subscribers {
+		if client.SocketID != excludeSocketID {
+			client.TrySend(message)
+			sent = true
+		}
+	}
+	if sent {
+		metrics.MessagesPublishedTotal.WithLabelValues(h.appID).Inc()
+	}
+}
+
 func (h *AppHub) BroadcastToChannel(channel string, message []byte, excludeSocketID string) {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	metrics.MessagesPublishedTotal.WithLabelValues(h.appID).Inc()
-
-	if subscribers, ok := h.channels[channel]; ok {
+	subscribers := h.channels[channel]
+	var targets []*Client
+	if len(subscribers) > 0 {
+		targets = make([]*Client, 0, len(subscribers))
 		for client := range subscribers {
 			if client.SocketID != excludeSocketID {
-				client.TrySend(message)
+				targets = append(targets, client)
 			}
 		}
+	}
+	h.mu.RUnlock()
+
+	if len(targets) == 0 {
+		return
+	}
+	metrics.MessagesPublishedTotal.WithLabelValues(h.appID).Inc()
+	for _, client := range targets {
+		client.TrySend(message)
 	}
 }
 

@@ -184,7 +184,9 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey 
 	socketID := generateSocketID()
 
 	client := core.NewClient(appHub, conn, socketID)
-	appHub.RegisterClient(client)
+	if !appHub.RegisterClient(client) {
+		return
+	}
 
 	establishedPayload := core.MarshalEvent(
 		"pusher:connection_established",
@@ -405,44 +407,13 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 		client.TrySend(successPayload)
 	}
 
-	// The ack is queued while the hub lock is held, so a concurrent broadcast
-	// cannot reach this client before subscription_succeeded.
-	isNewUser, accepted := client.AppHub.TrySubscribeWithAck(client, subData.Channel, member, ack)
+	_, accepted := client.AppHub.TrySubscribeWithAck(client, subData.Channel, member, ack)
 	if !accepted {
 		s.sendError(client, errorCodeOverCapacity, "Presence channel is full.")
 		return
 	}
 
 	s.globalHub.Debugger.Notify(client.AppHub.AppID(), "subscription", client.SocketID, subData.Channel, "", "")
-
-	if isPresence && isNewUser && member != nil {
-		userInfo := member.UserInfo
-		if len(userInfo) == 0 {
-			userInfo = json.RawMessage(`{}`)
-		}
-
-		memberData := map[string]interface{}{
-			"user_id":   member.UserID,
-			"user_info": userInfo,
-		}
-		memberAddedPayload := core.MarshalEvent(
-			"pusher_internal:member_added",
-			subData.Channel,
-			core.EncodeDataString(memberData),
-			"",
-		)
-		// Queue broadcast and webhook together so the ordered worker delivers
-		// member_added before any later member_removed for this channel.
-		client.AppHub.BroadcastToChannelAsync(subData.Channel, memberAddedPayload, client.SocketID)
-
-		client.AppHub.DispatchWebhook([]core.WebhookEvent{
-			{
-				Name:    "member_added",
-				Channel: subData.Channel,
-				UserID:  member.UserID,
-			},
-		})
-	}
 }
 
 func (s *Server) verifySubscriptionSignature(client *core.Client, subData PusherSubscribeData, appSecret, appKey string, isPresence bool) bool {

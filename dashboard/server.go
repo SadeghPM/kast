@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,15 @@ import (
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
-		return true
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true
+		}
+		parsed, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(parsed.Host, r.Host)
 	},
 }
 
@@ -398,9 +407,13 @@ func (s *Server) Start(ctx context.Context) {
 // handleHealth is an unauthenticated liveness probe. It intentionally omits
 // deployment details such as the listening port and public host.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	cfg := s.configManager.GetConfig()
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":     "online",
 		"apps_count": len(cfg.Apps),
 	})
@@ -633,16 +646,13 @@ const (
 	wsAuthOK wsAuthResult = iota
 	wsAuthUnauthorized
 	wsAuthLockedOut
+	wsAuthUnavailable
 )
 
-// authorizeWebSocket validates the /ws request. A one-time ticket is required
-// for browser clients so the long-lived admin token never enters a URL. An
-// Authorization: Bearer header is also accepted for non-browser clients and is
-// subject to the same brute-force lockout as the REST API.
 func (s *Server) authorizeWebSocket(r *http.Request) wsAuthResult {
 	token := s.configManager.GetConfig().AdminToken
 	if token == "" {
-		return wsAuthUnauthorized
+		return wsAuthUnavailable
 	}
 
 	if ticket := r.URL.Query().Get("ticket"); ticket != "" {
@@ -678,18 +688,25 @@ func (s *Server) authorizeWebSocket(r *http.Request) wsAuthResult {
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	appID := r.URL.Query().Get("app_id")
+	if appID == "" {
+		http.Error(w, "app_id is required", http.StatusBadRequest)
+		return
+	}
+	if s.configManager.GetAppByID(appID) == nil {
+		http.Error(w, "App not found", http.StatusNotFound)
+		return
+	}
+
 	switch s.authorizeWebSocket(r) {
+	case wsAuthUnavailable:
+		http.Error(w, "Admin token is not configured", http.StatusServiceUnavailable)
+		return
 	case wsAuthLockedOut:
 		http.Error(w, "Too many failed attempts. Try again later.", http.StatusTooManyRequests)
 		return
 	case wsAuthUnauthorized:
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	appID := r.URL.Query().Get("app_id")
-	if appID == "" {
-		http.Error(w, "app_id is required", http.StatusBadRequest)
 		return
 	}
 
@@ -773,6 +790,10 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.AppID == "" {
+		http.Error(w, "app_id is required", http.StatusBadRequest)
+		return
+	}
 	if req.Channel == "" || req.Event == "" {
 		http.Error(w, "channel and event are required", http.StatusBadRequest)
 		return
@@ -790,6 +811,8 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 
 	var dataStr string
 	switch v := req.Data.(type) {
+	case nil:
+		dataStr = ""
 	case string:
 		dataStr = v
 	default:

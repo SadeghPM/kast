@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -38,6 +39,11 @@ type webhookTask struct {
 	appID     string
 }
 
+type queueKey struct {
+	appID string
+	url   string
+}
+
 type appQueue struct {
 	tasks   []webhookTask
 	running bool
@@ -49,8 +55,10 @@ type Dispatcher struct {
 	Debugger       core.DebugNotifier
 	retryBaseDelay time.Duration
 
+	ctx      context.Context
+	cancel   context.CancelFunc
 	mu       sync.Mutex
-	queues   map[string]*appQueue
+	queues   map[queueKey]*appQueue
 	inFlight sync.WaitGroup
 }
 
@@ -58,12 +66,15 @@ func NewDispatcher(manager *config.Manager, debugger core.DebugNotifier) *Dispat
 	if debugger == nil {
 		debugger = core.NoopDebugNotifier{}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Dispatcher{
 		configManager:  manager,
 		client:         newSafeClient(),
 		Debugger:       debugger,
 		retryBaseDelay: 200 * time.Millisecond,
-		queues:         make(map[string]*appQueue),
+		ctx:            ctx,
+		cancel:         cancel,
+		queues:         make(map[queueKey]*appQueue),
 	}
 }
 
@@ -72,7 +83,7 @@ func NewDispatcher(manager *config.Manager, debugger core.DebugNotifier) *Dispat
 // refuses addresses in loopback/private/link-local ranges. Resolving again at
 // dial time (instead of trusting config validation) also defeats DNS rebinding.
 func newSafeClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
@@ -136,7 +147,9 @@ func (d *Dispatcher) Dispatch(appID string, events []core.WebhookEvent) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		slog.Error("Failed to marshal webhook payload", "error", err, "app_id", appID)
-		d.Debugger.Notify(appID, "webhook_error", "", "", "Failed to marshal webhook payload", err.Error())
+		if d.Debugger.HasSubscribers(appID) {
+			d.Debugger.Notify(appID, "webhook_error", "", "", "Failed to marshal webhook payload", err.Error())
+		}
 		return
 	}
 
@@ -154,11 +167,16 @@ func (d *Dispatcher) Dispatch(appID string, events []core.WebhookEvent) {
 }
 
 func (d *Dispatcher) enqueue(task webhookTask) {
+	key := queueKey{appID: task.appID, url: task.url}
 	d.mu.Lock()
-	q := d.queues[task.appID]
+	if d.ctx.Err() != nil {
+		d.mu.Unlock()
+		return
+	}
+	q := d.queues[key]
 	if q == nil {
 		q = &appQueue{}
-		d.queues[task.appID] = q
+		d.queues[key] = q
 	}
 	if len(q.tasks) >= maxWebhookQueue {
 		d.mu.Unlock()
@@ -172,21 +190,30 @@ func (d *Dispatcher) enqueue(task webhookTask) {
 	if !q.running {
 		q.running = true
 		d.inFlight.Add(1)
-		go d.runAppQueue(task.appID)
+		go d.runQueue(key)
 	}
 	d.mu.Unlock()
 }
 
-func (d *Dispatcher) runAppQueue(appID string) {
+func (d *Dispatcher) runQueue(key queueKey) {
 	defer d.inFlight.Done()
 	for {
+		if d.ctx.Err() != nil {
+			d.mu.Lock()
+			if q := d.queues[key]; q != nil {
+				q.running = false
+			}
+			delete(d.queues, key)
+			d.mu.Unlock()
+			return
+		}
 		d.mu.Lock()
-		q := d.queues[appID]
+		q := d.queues[key]
 		if q == nil || len(q.tasks) == 0 {
 			if q != nil {
 				q.running = false
 			}
-			delete(d.queues, appID)
+			delete(d.queues, key)
 			d.mu.Unlock()
 			return
 		}
@@ -206,22 +233,45 @@ func (d *Dispatcher) Wait() {
 	d.inFlight.Wait()
 }
 
+func (d *Dispatcher) Shutdown(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		d.inFlight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		d.cancel()
+		d.inFlight.Wait()
+	}
+}
+
 func (d *Dispatcher) sendWebhookWithRetry(task webhookTask) {
 	delay := d.retryBaseDelay
 	for attempt := 1; attempt <= maxWebhookTries; attempt++ {
+		if d.ctx.Err() != nil {
+			return
+		}
 		retry, ok := d.sendWebhookAttempt(task, attempt == maxWebhookTries)
 		if ok || !retry || attempt == maxWebhookTries {
 			return
 		}
 		if delay > 0 {
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-d.ctx.Done():
+				timer.Stop()
+				return
+			}
 			delay *= 2
 		}
 	}
 }
 
 func (d *Dispatcher) sendWebhookAttempt(task webhookTask, finalAttempt bool) (retry bool, ok bool) {
-	req, err := http.NewRequest(http.MethodPost, task.url, bytes.NewReader(task.body))
+	req, err := http.NewRequestWithContext(d.ctx, http.MethodPost, task.url, bytes.NewReader(task.body))
 	if err != nil {
 		slog.Error("Failed to create webhook request", "error", err, "url", task.url, "app_id", task.appID)
 		if d.Debugger.HasSubscribers(task.appID) {
@@ -244,7 +294,10 @@ func (d *Dispatcher) sendWebhookAttempt(task webhookTask, finalAttempt bool) (re
 		}
 		return true, false
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if d.Debugger.HasSubscribers(task.appID) {

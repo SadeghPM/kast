@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -198,7 +199,12 @@ func main() {
 	}()
 
 	dashServer := dashboard.NewServer(debugObserver, manager, globalHub)
-	go dashServer.Start(ctx)
+	var dashWG sync.WaitGroup
+	dashWG.Add(1)
+	go func() {
+		defer dashWG.Done()
+		dashServer.Start(ctx)
+	}()
 
 	wsServer := server.NewServer(globalHub, manager)
 	restAPI := api.NewAPI(globalHub, manager)
@@ -238,7 +244,7 @@ func main() {
 	go func() {
 		if err := mainSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("ListenAndServe failed", "error", err)
-			os.Exit(1)
+			stop()
 		}
 	}()
 
@@ -256,10 +262,9 @@ func main() {
 		slog.Error("Metrics server shutdown error", "error", err)
 	}
 
-	// Close all AppHubs, then wait for webhook deliveries that the shutdown
-	// cleanup enqueued (member_removed/channel_vacated) to finish.
 	globalHub.Close()
-	webhookDispatcher.Wait()
+	webhookDispatcher.Shutdown(shutdownCtx)
+	dashWG.Wait()
 
 	slog.Info("All servers stopped gracefully")
 }
