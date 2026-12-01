@@ -1304,18 +1304,13 @@
 
     function handleIncomingEvent(event) {
         const normalized = {
+            id: state.nextEventId++,
             type: typeof event.type === 'string' && event.type ? event.type : 'event',
             event: event.event || '',
             channel: event.channel || '',
             socket_id: event.socket_id || '',
-        const normalized = {
-            id: state.nextEventId++,
-            type: event.type || 'info',
             data: event.data == null ? '' : String(event.data),
-            time: event.time || new Date().toISOString(),
-            channel: event.channel || '',
-            socket_id: event.socket_id || '',
-            event: event.event || ''
+            time: event.time || new Date().toISOString()
         };
 
         if (state.paused) {
