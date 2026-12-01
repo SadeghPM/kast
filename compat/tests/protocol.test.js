@@ -27,7 +27,12 @@ let webhooks;
 
 before(async () => {
   webhooks = await startWebhookReceiver();
-  server = await startServer({ webhookUrl: webhooks.url });
+  try {
+    server = await startServer({ webhookUrl: webhooks.url });
+  } catch (err) {
+    await webhooks.close();
+    throw err;
+  }
 });
 
 after(async () => {
@@ -580,7 +585,7 @@ describe('REST API', () => {
     });
     const signed = buildSignedRequest({
       baseUrl: server.baseUrl,
-      appId: '3',
+      appId: '30',
       key: '278d425bdf160c739803',
       secret: '7ad3773142a6692b25b8',
       body,

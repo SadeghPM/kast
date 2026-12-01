@@ -27,11 +27,15 @@ function getFreePort() {
   });
 }
 
-function waitForPort(port, timeout = 15000) {
+function waitForPort(port, child = null, timeout = 15000) {
   const deadline = Date.now() + timeout;
 
   return new Promise((resolve, reject) => {
     const tryConnect = () => {
+      if (child && child.exitCode !== null) {
+        reject(new Error(`Server exited early with code ${child.exitCode}`));
+        return;
+      }
       const socket = net.connect({ port, host: '127.0.0.1' });
       let settled = false;
 
@@ -92,7 +96,7 @@ apps:
     app_secret: "other-secret"
     allowed_origins: ["*"]
     webhooks: []
-  - app_id: "3"
+  - app_id: "30"
     app_key: "278d425bdf160c739803"
     app_secret: "7ad3773142a6692b25b8"
     allowed_origins: ["*"]
@@ -126,7 +130,7 @@ async function startServer({ webhookUrl } = {}) {
   const logStream = fs.createWriteStream(logPath, { flags: 'a' });
   let logs = '';
 
-  const child = spawn(binary, ['-config', configPath], {
+  const child = spawn(binary, ['-config', configPath, '-allow-local-webhooks'], {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -146,7 +150,7 @@ async function startServer({ webhookUrl } = {}) {
   });
 
   try {
-    await waitForPort(port);
+    await waitForPort(port, child);
   } catch (err) {
     child.kill('SIGKILL');
     await once(child, 'exit').catch(() => {});
@@ -177,7 +181,7 @@ async function startServer({ webhookUrl } = {}) {
     }),
     official: createBackend({
       ...options,
-      appId: '3',
+      appId: '30',
       key: '278d425bdf160c739803',
       secret: '7ad3773142a6692b25b8',
     }),

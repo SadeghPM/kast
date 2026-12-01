@@ -60,11 +60,14 @@ func mustParseCIDRs(entries []string) []*net.IPNet {
 	return networks
 }
 
-// IsBlockedIP reports whether ip is in a range webhooks must not connect to.
-// IPv4-mapped IPv6 addresses are normalized to IPv4 before matching.
+var AllowLoopbackWebhooks bool
+
 func IsBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
+	}
+	if AllowLoopbackWebhooks && ip.IsLoopback() {
+		return false
 	}
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4

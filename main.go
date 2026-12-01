@@ -92,7 +92,9 @@ func reconcileAppHubs(globalHub *core.GlobalHub, previous, current []config.AppC
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to the YAML configuration file")
+	allowLocalWebhooks := flag.Bool("allow-local-webhooks", false, "allow webhook delivery to loopback addresses")
 	flag.Parse()
+	config.AllowLoopbackWebhooks = *allowLocalWebhooks
 
 	// Root context cancelled on SIGINT/SIGTERM for graceful shutdown.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

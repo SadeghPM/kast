@@ -30,11 +30,8 @@ var (
 	ErrAppNotFound = errors.New("app not found")
 )
 
-// slugRegex matches valid slug identifiers: lowercase letters, digits, and hyphens.
-// Must start and end with a letter or digit, 2-64 characters.
 var slugRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$`)
 
-// IsValidSlug checks if a string is a valid slug (lowercase, digits, hyphens, 2-64 chars).
 func IsValidSlug(s string) bool {
 	if len(s) < 2 || len(s) > 64 {
 		return false
