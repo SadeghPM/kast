@@ -30,7 +30,7 @@ var (
 	ErrAppNotFound = errors.New("app not found")
 )
 
-var slugRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$`)
+var slugRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$`)
 
 func IsValidSlug(s string) bool {
 	if len(s) < 2 || len(s) > 64 {
@@ -239,7 +239,7 @@ func validateConfig(cfg *Config) error {
 		// app_id becomes part of the REST route (/apps/<id>/events) and the
 		// dashboard API, so enforce the same slug rule AddApp uses.
 		if !IsValidSlug(app.AppID) {
-			return fmt.Errorf("apps[%d]: app_id %q must be a valid slug (lowercase letters, digits, hyphens, 2-64 chars)", i, app.AppID)
+			return fmt.Errorf("apps[%d]: app_id %q must be a valid slug (lowercase letters, digits, hyphens, underscores, 2-64 chars)", i, app.AppID)
 		}
 		if err := ValidateWebhookURLs(app.Webhooks); err != nil {
 			return fmt.Errorf("app %q: %w", app.AppID, err)
@@ -382,7 +382,7 @@ func (m *Manager) AddApp(app AppConfig) error {
 	}
 
 	if !IsValidSlug(app.AppID) {
-		return fmt.Errorf("%w: app_id must be a valid slug (lowercase letters, digits, hyphens, 2-64 chars, no leading/trailing hyphen)", ErrAppInvalid)
+		return fmt.Errorf("%w: app_id must be a valid slug (lowercase letters, digits, hyphens, underscores, 2-64 chars)", ErrAppInvalid)
 	}
 
 	if strings.TrimSpace(app.AppKey) == "" {

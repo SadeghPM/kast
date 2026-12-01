@@ -893,14 +893,14 @@
        New tenant
        ============================================================ */
 
-    const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/;
+    const SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$/;
 
     function validateSlug(value) {
         if (value.length < 2 || value.length > 64) {
             return 'App ID must be between 2 and 64 characters.';
         }
         if (!SLUG_PATTERN.test(value)) {
-            return 'Use lowercase letters, digits and hyphens only, starting and ending with a letter or digit.';
+            return 'Use lowercase letters, digits, hyphens and underscores only, starting and ending with a letter or digit.';
         }
         if (state.apps.some((app) => app.app_id.toLowerCase() === value.toLowerCase())) {
             return 'App ID already exists. Must be unique.';

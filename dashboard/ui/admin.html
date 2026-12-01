@@ -402,8 +402,8 @@
 
                     <div class="field">
                         <label for="tenant-app-id">App ID <span class="required">*</span></label>
-                        <input class="input" type="text" id="tenant-app-id" placeholder="e.g. my-app" required pattern="[a-z0-9][a-z0-9-]*[a-z0-9]" autocomplete="off" spellcheck="false" aria-describedby="tenant-app-id-hint">
-                        <p class="field-hint" id="tenant-app-id-hint">2–64 characters. Lowercase letters, digits and hyphens only.</p>
+                        <input class="input" type="text" id="tenant-app-id" placeholder="e.g. my-app" required pattern="[a-z0-9][a-z0-9_-]*[a-z0-9]" autocomplete="off" spellcheck="false" aria-describedby="tenant-app-id-hint">
+                        <p class="field-hint" id="tenant-app-id-hint">2–64 characters. Lowercase letters, digits, hyphens and underscores only.</p>
                         <p class="field-error" id="slug-error" hidden></p>
                     </div>
 

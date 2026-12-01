@@ -468,7 +468,7 @@ func TestManager_AddApp_InvalidID(t *testing.T) {
 		{"starts with hyphen", "-abc"},
 		{"ends with hyphen", "abc-"},
 		{"uppercase letters", "App-Id"},
-		{"invalid characters", "app_id"},
+		{"invalid characters", "app/id"},
 	}
 
 	for _, tc := range tests {
@@ -724,6 +724,15 @@ func TestManager_UpdateApp_NotFound(t *testing.T) {
 	err := manager.UpdateApp("non-existent", []string{"*"}, nil)
 	if err == nil {
 		t.Fatal("Expected error for updating non-existent app, got nil")
+	}
+}
+
+func TestIsValidSlug_AllowsUnderscores(t *testing.T) {
+	if !IsValidSlug("sib_support_nova") {
+		t.Fatal("Expected sib_support_nova to be valid")
+	}
+	if IsValidSlug("_leading") || IsValidSlug("trailing_") {
+		t.Fatal("Expected leading/trailing underscores to be invalid")
 	}
 }
 
