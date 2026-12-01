@@ -42,6 +42,12 @@ curl -sSL https://raw.githubusercontent.com/SadeghPM/pusher-server-go/main/insta
 
 The script installs the latest Linux x86_64 or arm64 release, prompts you for configuration details (including the public Pusher URL), creates a `config.yaml` file under `/opt/pusher-clone/config.yaml`, and sets up a systemd service to run it. The downloaded archive is verified against the release's `checksums.txt` with SHA-256 before it is extracted. Only the Pusher port is opened in the firewall; the dashboard and metrics ports are left closed so they can be reached through an SSH tunnel or a reverse proxy. On other platforms, build from source with `go build .`.
 
+To **update** an existing installation to the latest release while keeping your current `config.yaml`, re-run the installer (or pass `--update` to skip the overwrite prompt non-interactively):
+
+```bash
+curl -sSL https://raw.githubusercontent.com/SadeghPM/pusher-server-go/main/install.sh | sudo bash -s -- --update
+```
+
 ### Method 2: Manual Binary Installation
 
 1. Download the latest Linux x86_64 or arm64 binary from the [GitHub Releases](https://github.com/SadeghPM/pusher-server-go/releases) page, or build from source with `go build .`.

@@ -14,6 +14,14 @@ die() {
   exit 1
 }
 
+UPDATE_MODE=0
+for arg in "$@"; do
+  case "${arg}" in
+    -u|--update) UPDATE_MODE=1 ;;
+    *) die "Unknown option: ${arg}" ;;
+  esac
+done
+
 echo -e "${GREEN}Starting Pusher Clone Installation...${NC}"
 
 # 1. Check for root
@@ -21,13 +29,12 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   die "Please run as root (use sudo)"
 fi
 
-# When the script is piped through curl, stdin is the script itself. Read
-# prompts from the controlling terminal on a separate fd; reassigning stdin
-# would make bash continue reading the script from the terminal.
 if [ -t 0 ]; then
   PROMPT_FD=0
 elif exec 3</dev/tty 2>/dev/null; then
   PROMPT_FD=3
+elif [ "${UPDATE_MODE}" -eq 1 ] && [ -f "/opt/pusher-clone/config.yaml" ]; then
+  PROMPT_FD=""
 else
   die "This installer requires an interactive terminal."
 fi
@@ -116,13 +123,17 @@ echo -e "${GREEN}--- Configuration ---${NC}"
 WRITE_CONFIG=1
 if [ -f "${CONFIG_FILE}" ]; then
   echo -e "${YELLOW}An existing config was found at ${CONFIG_FILE}.${NC}"
-  echo ""
-  echo -e "${CYAN}${BOLD}[?] Overwrite it? A backup will be kept. [y/N]:${NC} "
-  read -r -u "${PROMPT_FD}" OVERWRITE
-  case "${OVERWRITE}" in
-    y|Y) cp -p "${CONFIG_FILE}" "${CONFIG_FILE}.bak.$(date +%Y%m%d%H%M%S)" ;;
-    *) WRITE_CONFIG=0 ;;
-  esac
+  if [ "${UPDATE_MODE}" -eq 1 ]; then
+    WRITE_CONFIG=0
+  else
+    echo ""
+    echo -e "${CYAN}${BOLD}[?] Overwrite it? A backup will be kept. [y/N]:${NC} "
+    read -r -u "${PROMPT_FD}" OVERWRITE
+    case "${OVERWRITE}" in
+      y|Y) cp -p "${CONFIG_FILE}" "${CONFIG_FILE}.bak.$(date +%Y%m%d%H%M%S)" ;;
+      *) WRITE_CONFIG=0 ;;
+    esac
+  fi
 fi
 
 if [ "${WRITE_CONFIG}" -eq 1 ]; then
