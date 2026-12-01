@@ -28,8 +28,23 @@ jobs:
           cache: npm
           cache-dependency-path: compat/package-lock.json
 
-      - name: Run Go tests
-        run: go test ./...
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go tests with race detector
+        run: go test -race ./...
+
+      - name: Lint install.sh with shellcheck
+        run: shellcheck install.sh
 
       - name: Install compatibility test dependencies
         working-directory: compat

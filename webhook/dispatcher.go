@@ -25,13 +25,32 @@ type WebhookPayload struct {
 	Events []core.WebhookEvent `json:"events"`
 }
 
-type Dispatcher struct {
-	configManager *config.Manager
-	client        *http.Client
-	Debugger      core.DebugNotifier
+const (
+	maxWebhookQueue = 256
+	maxWebhookTries = 3
+)
 
-	// inFlight tracks webhook deliveries so a graceful shutdown can wait for
-	// them instead of exiting while requests are still running.
+type webhookTask struct {
+	url       string
+	body      []byte
+	appKey    string
+	signature string
+	appID     string
+}
+
+type appQueue struct {
+	tasks   []webhookTask
+	running bool
+}
+
+type Dispatcher struct {
+	configManager  *config.Manager
+	client         *http.Client
+	Debugger       core.DebugNotifier
+	retryBaseDelay time.Duration
+
+	mu       sync.Mutex
+	queues   map[string]*appQueue
 	inFlight sync.WaitGroup
 }
 
@@ -40,9 +59,11 @@ func NewDispatcher(manager *config.Manager, debugger core.DebugNotifier) *Dispat
 		debugger = core.NoopDebugNotifier{}
 	}
 	return &Dispatcher{
-		configManager: manager,
-		client:        newSafeClient(),
-		Debugger:      debugger,
+		configManager:  manager,
+		client:         newSafeClient(),
+		Debugger:       debugger,
+		retryBaseDelay: 200 * time.Millisecond,
+		queues:         make(map[string]*appQueue),
 	}
 }
 
@@ -122,50 +143,124 @@ func (d *Dispatcher) Dispatch(appID string, events []core.WebhookEvent) {
 	signature := generateSignature(appCfg.AppSecret, body)
 
 	for _, webhookURL := range appCfg.Webhooks {
-		// Config loading and the dashboard API validate webhook URLs before
-		// storing them. The HTTP client re-validates every resolved address at
-		// dial time, so no blocking DNS lookup is needed here (this runs on the
-		// hub's ordered work queue).
-		d.inFlight.Add(1)
-		go func(url string) {
-			defer d.inFlight.Done()
-			d.sendWebhook(url, body, appCfg.AppKey, signature, appID)
-		}(webhookURL)
+		d.enqueue(webhookTask{
+			url:       webhookURL,
+			body:      body,
+			appKey:    appCfg.AppKey,
+			signature: signature,
+			appID:     appID,
+		})
 	}
 }
 
-// Wait blocks until all webhook deliveries started by Dispatch have finished.
-// Call it after the hubs have been closed and their work queues drained.
+func (d *Dispatcher) enqueue(task webhookTask) {
+	d.mu.Lock()
+	q := d.queues[task.appID]
+	if q == nil {
+		q = &appQueue{}
+		d.queues[task.appID] = q
+	}
+	if len(q.tasks) >= maxWebhookQueue {
+		d.mu.Unlock()
+		slog.Warn("Webhook queue full, dropping event", "app_id", task.appID, "url", task.url)
+		if d.Debugger.HasSubscribers(task.appID) {
+			d.Debugger.Notify(task.appID, "webhook_error", "", "", "Webhook queue full", fmt.Sprintf("URL: %s", task.url))
+		}
+		return
+	}
+	q.tasks = append(q.tasks, task)
+	if !q.running {
+		q.running = true
+		d.inFlight.Add(1)
+		go d.runAppQueue(task.appID)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) runAppQueue(appID string) {
+	defer d.inFlight.Done()
+	for {
+		d.mu.Lock()
+		q := d.queues[appID]
+		if q == nil || len(q.tasks) == 0 {
+			if q != nil {
+				q.running = false
+			}
+			delete(d.queues, appID)
+			d.mu.Unlock()
+			return
+		}
+		task := q.tasks[0]
+		q.tasks[0] = webhookTask{}
+		q.tasks = q.tasks[1:]
+		if len(q.tasks) == 0 {
+			q.tasks = nil
+		}
+		d.mu.Unlock()
+
+		d.sendWebhookWithRetry(task)
+	}
+}
+
 func (d *Dispatcher) Wait() {
 	d.inFlight.Wait()
 }
 
-func (d *Dispatcher) sendWebhook(url string, body []byte, appKey, signature, appID string) {
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(body))
+func (d *Dispatcher) sendWebhookWithRetry(task webhookTask) {
+	delay := d.retryBaseDelay
+	for attempt := 1; attempt <= maxWebhookTries; attempt++ {
+		retry, ok := d.sendWebhookAttempt(task, attempt == maxWebhookTries)
+		if ok || !retry || attempt == maxWebhookTries {
+			return
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+	}
+}
+
+func (d *Dispatcher) sendWebhookAttempt(task webhookTask, finalAttempt bool) (retry bool, ok bool) {
+	req, err := http.NewRequest(http.MethodPost, task.url, bytes.NewReader(task.body))
 	if err != nil {
-		slog.Error("Failed to create webhook request", "error", err, "url", url, "app_id", appID)
-		d.Debugger.Notify(appID, "webhook_error", "", "", "Failed to create webhook request", fmt.Sprintf("URL: %s, Error: %s", url, err.Error()))
-		return
+		slog.Error("Failed to create webhook request", "error", err, "url", task.url, "app_id", task.appID)
+		if d.Debugger.HasSubscribers(task.appID) {
+			d.Debugger.Notify(task.appID, "webhook_error", "", "", "Failed to create webhook request", fmt.Sprintf("URL: %s, Error: %s", task.url, err.Error()))
+		}
+		return false, false
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Pusher-Key", appKey)
-	req.Header.Set("X-Pusher-Signature", signature)
+	req.Header.Set("X-Pusher-Key", task.appKey)
+	req.Header.Set("X-Pusher-Signature", task.signature)
 
 	resp, err := d.client.Do(req)
 	if err != nil {
-		slog.Error("Failed to send webhook", "error", err, "url", url, "app_id", appID)
-		d.Debugger.Notify(appID, "webhook_error", "", "", "Failed to send webhook", fmt.Sprintf("URL: %s, Error: %s", url, err.Error()))
-		return
+		if finalAttempt {
+			slog.Error("Failed to send webhook", "error", err, "url", task.url, "app_id", task.appID)
+			if d.Debugger.HasSubscribers(task.appID) {
+				d.Debugger.Notify(task.appID, "webhook_error", "", "", "Failed to send webhook", fmt.Sprintf("URL: %s, Error: %s", task.url, err.Error()))
+			}
+		}
+		return true, false
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		slog.Error("Webhook failed with non-2xx status", "status", resp.StatusCode, "url", url, "app_id", appID)
-		d.Debugger.Notify(appID, "webhook_error", "", "", "Webhook failed with non-2xx status", fmt.Sprintf("URL: %s, Status: %d", url, resp.StatusCode))
-	} else {
-		d.Debugger.Notify(appID, "webhook_success", "", "", "Webhook sent successfully", fmt.Sprintf("URL: %s, Status: %d", url, resp.StatusCode))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if d.Debugger.HasSubscribers(task.appID) {
+			d.Debugger.Notify(task.appID, "webhook_success", "", "", "Webhook sent successfully", fmt.Sprintf("URL: %s, Status: %d", task.url, resp.StatusCode))
+		}
+		return false, true
 	}
+
+	shouldRetry := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+	if finalAttempt || !shouldRetry {
+		slog.Error("Webhook failed with non-2xx status", "status", resp.StatusCode, "url", task.url, "app_id", task.appID)
+		if d.Debugger.HasSubscribers(task.appID) {
+			d.Debugger.Notify(task.appID, "webhook_error", "", "", "Webhook failed with non-2xx status", fmt.Sprintf("URL: %s, Status: %d", task.url, resp.StatusCode))
+		}
+	}
+	return shouldRetry, false
 }
 
 func generateSignature(secret string, data []byte) string {

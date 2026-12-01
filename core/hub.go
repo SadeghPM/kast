@@ -17,11 +17,15 @@ type ChannelMember struct {
 
 // AppHub tracks the state for a single tenant (application).
 type AppHub struct {
-	mu         sync.RWMutex
-	appID      string
-	clients    map[string]*Client
-	channels   map[string]map[*Client]*ChannelMember
-	dispatcher WebhookDispatcher
+	mu       sync.RWMutex
+	appID    string
+	clients  map[string]*Client
+	channels map[string]map[*Client]*ChannelMember
+	// presenceUsers counts connections per user ID for each presence
+	// channel. It is guarded by mu, so distinct-user checks and member_added
+	// /member_removed detection are O(1) instead of scanning every member.
+	presenceUsers map[string]map[string]int
+	dispatcher    WebhookDispatcher
 
 	// registerMu serializes client registration with shutdown. Once closing is
 	// set, no new client may join the hub.
@@ -46,10 +50,11 @@ func NewAppHub(appID string, dispatcher WebhookDispatcher) *AppHub {
 		dispatcher = &NoopWebhookDispatcher{}
 	}
 	h := &AppHub{
-		appID:      appID,
-		clients:    make(map[string]*Client),
-		channels:   make(map[string]map[*Client]*ChannelMember),
-		dispatcher: dispatcher,
+		appID:         appID,
+		clients:       make(map[string]*Client),
+		channels:      make(map[string]map[*Client]*ChannelMember),
+		presenceUsers: make(map[string]map[string]int),
+		dispatcher:    dispatcher,
 	}
 	h.workCond = sync.NewCond(&h.workMu)
 	h.workers.Add(1)
@@ -209,13 +214,13 @@ func (h *AppHub) UnregisterClient(client *Client) {
 	delete(h.clients, client.SocketID)
 	metrics.ActiveConnections.WithLabelValues(h.appID).Dec()
 
-	// Remove from all channels. The hub lock stays held so the cleanup
-	// broadcasts and webhooks are enqueued before clientsWG is released.
-	var channelsToRemove []string
-	for channelName, subscribers := range h.channels {
-		if _, ok := subscribers[client]; ok {
-			channelsToRemove = append(channelsToRemove, channelName)
-		}
+	// Remove only this client's channels. The hub lock stays held so the
+	// cleanup broadcasts and webhooks are enqueued before clientsWG is
+	// released. A per-client set keeps this O(channels for client) instead of
+	// scanning every channel in the app.
+	channelsToRemove := make([]string, 0, len(client.channels))
+	for channelName := range client.channels {
+		channelsToRemove = append(channelsToRemove, channelName)
 	}
 
 	for _, channelName := range channelsToRemove {
@@ -239,45 +244,24 @@ func (h *AppHub) Unsubscribe(client *Client, channel string) {
 func (h *AppHub) removeClientFromChannel(client *Client, channel string) {
 	subscribers, ok := h.channels[channel]
 	if !ok {
+		delete(client.channels, channel)
 		return
 	}
 
 	member, ok := subscribers[client]
 	if !ok {
+		delete(client.channels, channel)
 		return
 	}
 
 	delete(subscribers, client)
-	if client.channelCount > 0 {
-		client.channelCount--
-	}
+	delete(client.channels, channel)
 
-	// If presence channel, check if this was the last connection for this user
-	if member != nil {
-		hasOtherConnections := false
-		for _, m := range subscribers {
-			if m != nil && m.UserID == member.UserID {
-				hasOtherConnections = true
-				break
-			}
-		}
-		if !hasOtherConnections {
-			payload := MarshalEvent(
-				"pusher_internal:member_removed",
-				channel,
-				EncodeDataString(map[string]string{"user_id": member.UserID}),
-				"",
-			)
-			h.BroadcastToChannelAsync(channel, payload, "")
-
-			h.DispatchWebhook([]WebhookEvent{
-				{
-					Name:    "member_removed",
-					Channel: channel,
-					UserID:  member.UserID,
-				},
-			})
-		}
+	// If this is a presence channel, only the last connection for a user
+	// produces member_removed. The per-user connection count makes that an
+	// O(1) lookup instead of a scan over every remaining member.
+	if member != nil && h.removePresenceUserLocked(channel, member.UserID) {
+		h.broadcastMemberRemovedLocked(channel, member.UserID)
 	}
 
 	if len(subscribers) == 0 {
@@ -290,6 +274,45 @@ func (h *AppHub) removeClientFromChannel(client *Client, channel string) {
 			},
 		})
 	}
+}
+
+// removePresenceUserLocked decrements the connection count for userID and
+// reports whether the user has no connections left on the channel. It must be
+// called with h.mu.Lock() held.
+func (h *AppHub) removePresenceUserLocked(channel, userID string) bool {
+	counts := h.presenceUsers[channel]
+	if counts == nil {
+		return true
+	}
+	if n := counts[userID]; n > 1 {
+		counts[userID] = n - 1
+		return false
+	}
+	delete(counts, userID)
+	if len(counts) == 0 {
+		delete(h.presenceUsers, channel)
+	}
+	return true
+}
+
+// broadcastMemberRemovedLocked enqueues the presence event and webhook for a
+// user that has just left the channel. It must be called with h.mu held.
+func (h *AppHub) broadcastMemberRemovedLocked(channel, userID string) {
+	payload := MarshalEvent(
+		"pusher_internal:member_removed",
+		channel,
+		EncodeDataString(map[string]string{"user_id": userID}),
+		"",
+	)
+	h.BroadcastToChannelAsync(channel, payload, "")
+
+	h.DispatchWebhook([]WebhookEvent{
+		{
+			Name:    "member_removed",
+			Channel: channel,
+			UserID:  userID,
+		},
+	})
 }
 
 // Subscribe adds a client to a channel. It is a convenience wrapper around
@@ -324,19 +347,20 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 	subscribers := h.channels[channel]
 	existing, alreadySubscribed := subscribers[client]
 
-	if member != nil {
-		// Count distinct user IDs, not connections: many tabs for one user
-		// must not consume the channel's member budget.
-		users := make(map[string]struct{}, len(subscribers))
-		for existingClient, existingMember := range subscribers {
-			if existingClient == client || existingMember == nil {
-				continue
-			}
-			users[existingMember.UserID] = struct{}{}
+	// A client that re-subscribes with a different presence identity must
+	// release the old user before the cap is checked for the new one.
+	if member != nil && alreadySubscribed && existing != nil && existing.UserID != member.UserID {
+		if h.removePresenceUserLocked(channel, existing.UserID) {
+			h.broadcastMemberRemovedLocked(channel, existing.UserID)
 		}
+	}
 
-		_, userExists := users[member.UserID]
-		if !userExists && len(users) >= MaxPresenceMembersPerChannel {
+	if member != nil {
+		counts := h.presenceUsers[channel]
+		userExists := counts[member.UserID] > 0
+		// len(counts) is the number of distinct users; tabs for one user
+		// share a single budget slot.
+		if !userExists && len(counts) >= MaxPresenceMembersPerChannel {
 			return false, false
 		}
 		isNewUser = !userExists
@@ -359,9 +383,19 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 	}
 
 	if !alreadySubscribed {
-		client.channelCount++
+		if client.channels == nil {
+			client.channels = make(map[string]struct{})
+		}
+		client.channels[channel] = struct{}{}
 	}
 	h.channels[channel][client] = member
+
+	if member != nil && (!alreadySubscribed || existing == nil || existing.UserID != member.UserID) {
+		if h.presenceUsers[channel] == nil {
+			h.presenceUsers[channel] = make(map[string]int)
+		}
+		h.presenceUsers[channel][member.UserID]++
+	}
 
 	if ack != nil {
 		ack(h.presenceMembersLocked(channel))
@@ -369,22 +403,29 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 	return isNewUser, true
 }
 
-func (h *AppHub) RLockChannels(cb func(map[string]map[*Client]*ChannelMember)) {
+func (h *AppHub) IsSubscribed(client *Client, channel string) (*ChannelMember, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	cb(h.channels)
+	if subscribers, ok := h.channels[channel]; ok {
+		if member, ok := subscribers[client]; ok {
+			return member, true
+		}
+	}
+	return nil, false
 }
 
 // SubscriptionInfo returns how many channels a client is subscribed to and
-// whether it is already subscribed to channel. The count is maintained under
-// the hub lock, so this is O(1) rather than a scan of every channel.
+// whether it is already subscribed to channel. The count is read from the
+// client's per-client set, so this is O(1) rather than a scan of every
+// channel.
 func (h *AppHub) SubscriptionInfo(client *Client, channel string) (count int, subscribed bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	subscribers := h.channels[channel]
 	_, subscribed = subscribers[client]
-	return client.channelCount, subscribed
+	count = len(client.channels)
+	return count, subscribed
 }
 
 func (h *AppHub) GetPresenceMembers(channel string) map[string]json.RawMessage {
@@ -435,7 +476,7 @@ func (h *AppHub) BroadcastToChannel(channel string, message []byte, excludeSocke
 // GlobalHub manages all AppHubs across the server.
 type GlobalHub struct {
 	mu         sync.RWMutex
-	AppHubs    map[string]*AppHub // map AppID to AppHub
+	appHubs    map[string]*AppHub // map AppID to AppHub
 	dispatcher WebhookDispatcher
 	Debugger   DebugNotifier
 }
@@ -448,7 +489,7 @@ func NewGlobalHub(dispatcher WebhookDispatcher, debugger DebugNotifier) *GlobalH
 		debugger = NoopDebugNotifier{}
 	}
 	return &GlobalHub{
-		AppHubs:    make(map[string]*AppHub),
+		appHubs:    make(map[string]*AppHub),
 		dispatcher: dispatcher,
 		Debugger:   debugger,
 	}
@@ -458,20 +499,21 @@ func (gh *GlobalHub) GetOrCreateAppHub(appID string) *AppHub {
 	gh.mu.Lock()
 	defer gh.mu.Unlock()
 
-	if hub, ok := gh.AppHubs[appID]; ok {
+	if hub, ok := gh.appHubs[appID]; ok {
 		return hub
 	}
 
 	newHub := NewAppHub(appID, gh.dispatcher)
-	gh.AppHubs[appID] = newHub
+	gh.appHubs[appID] = newHub
 	return newHub
 }
 
-func (gh *GlobalHub) GetAppHub(appID string) *AppHub {
+// HasAppHub reports whether an AppHub exists for appID.
+func (gh *GlobalHub) HasAppHub(appID string) bool {
 	gh.mu.RLock()
 	defer gh.mu.RUnlock()
-
-	return gh.AppHubs[appID]
+	_, ok := gh.appHubs[appID]
+	return ok
 }
 
 // RemoveAppHub disconnects all clients and removes the hub for an app. It is
@@ -479,8 +521,8 @@ func (gh *GlobalHub) GetAppHub(appID string) *AppHub {
 // connections or goroutines.
 func (gh *GlobalHub) RemoveAppHub(appID string) {
 	gh.mu.Lock()
-	hub := gh.AppHubs[appID]
-	delete(gh.AppHubs, appID)
+	hub := gh.appHubs[appID]
+	delete(gh.appHubs, appID)
 	gh.mu.Unlock()
 
 	if hub != nil {
@@ -491,8 +533,8 @@ func (gh *GlobalHub) RemoveAppHub(appID string) {
 // Close shuts down all AppHubs. Call on graceful shutdown.
 func (gh *GlobalHub) Close() {
 	gh.mu.RLock()
-	hubs := make([]*AppHub, 0, len(gh.AppHubs))
-	for _, hub := range gh.AppHubs {
+	hubs := make([]*AppHub, 0, len(gh.appHubs))
+	for _, hub := range gh.appHubs {
 		hubs = append(hubs, hub)
 	}
 	gh.mu.RUnlock()

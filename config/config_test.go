@@ -481,27 +481,6 @@ func TestManager_AddApp_InvalidID(t *testing.T) {
 	}
 }
 
-func TestManager_GetAllApps(t *testing.T) {
-	manager := NewManagerFromConfig(&Config{
-		Apps: []AppConfig{
-			{AppID: "app1", AppKey: "key1", AppSecret: "secret1"},
-			{AppID: "app2", AppKey: "key2", AppSecret: "secret2"},
-		},
-	})
-
-	apps := manager.GetAllApps()
-	if len(apps) != 2 {
-		t.Fatalf("Expected 2 apps, got %d", len(apps))
-	}
-
-	// Verify it's a copy (modifying returned slice shouldn't affect manager)
-	apps[0].AppID = "modified"
-	original := manager.GetAppByID("app1")
-	if original == nil {
-		t.Fatal("Original app1 should still exist after modifying returned copy")
-	}
-}
-
 func TestManager_DeleteApp(t *testing.T) {
 	// Create a temporary directory
 	tempDir, err := os.MkdirTemp("", "config_test_deleteapp")
@@ -557,19 +536,17 @@ apps:
 		t.Fatal("Expected app2 to still exist")
 	}
 
-	// Verify config list length
-	apps := manager.GetAllApps()
+	apps := manager.GetConfig().Apps
 	if len(apps) != 1 {
 		t.Fatalf("Expected 1 app remaining, got %d", len(apps))
 	}
 
-	// Verify persisted to disk
 	manager2, err := NewManager(tempFile)
 	if err != nil {
 		t.Fatalf("Failed to reload config from disk: %v", err)
 	}
-	if len(manager2.GetAllApps()) != 1 {
-		t.Fatalf("Expected 1 app on disk, got %d", len(manager2.GetAllApps()))
+	if len(manager2.GetConfig().Apps) != 1 {
+		t.Fatalf("Expected 1 app on disk, got %d", len(manager2.GetConfig().Apps))
 	}
 	if manager2.GetAppByID("app1") != nil {
 		t.Fatal("Expected app1 to be deleted from disk")
@@ -747,5 +724,51 @@ func TestManager_UpdateApp_NotFound(t *testing.T) {
 	err := manager.UpdateApp("non-existent", []string{"*"}, nil)
 	if err == nil {
 		t.Fatal("Expected error for updating non-existent app, got nil")
+	}
+}
+
+func TestManager_ReloadWithHook(t *testing.T) {
+	tempFile := filepath.Join(t.TempDir(), "config.yaml")
+	initial := []byte("port: \"6001\"\napps:\n  - app_id: \"app1\"\n    app_key: \"key1\"\n    app_secret: \"secret1\"\n")
+	if err := os.WriteFile(tempFile, initial, 0600); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	manager, err := NewManager(tempFile)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+
+	updated := []byte("port: \"6001\"\napps:\n  - app_id: \"app2\"\n    app_key: \"key2\"\n    app_secret: \"secret2\"\n")
+	if err := os.WriteFile(tempFile, updated, 0600); err != nil {
+		t.Fatalf("Failed to update config: %v", err)
+	}
+
+	var prevCount, nextCount int
+	if err := manager.ReloadWithHook(func(previous, next []AppConfig) {
+		prevCount = len(previous)
+		nextCount = len(next)
+	}); err != nil {
+		t.Fatalf("ReloadWithHook failed: %v", err)
+	}
+
+	if prevCount != 1 || nextCount != 1 {
+		t.Fatalf("Expected hook counts 1 -> 1, got %d -> %d", prevCount, nextCount)
+	}
+	if manager.GetAppByID("app1") != nil {
+		t.Fatal("Expected app1 to be removed after reload")
+	}
+	if manager.GetAppByID("app2") == nil {
+		t.Fatal("Expected app2 to be present after reload")
+	}
+
+	if err := os.WriteFile(tempFile, []byte("invalid: [yaml"), 0600); err != nil {
+		t.Fatalf("Failed to write invalid config: %v", err)
+	}
+	if err := manager.Reload(); err == nil {
+		t.Fatal("Expected error on invalid YAML reload")
+	}
+	if manager.GetAppByID("app2") == nil {
+		t.Fatal("Expected previous config to remain intact on failed reload")
 	}
 }

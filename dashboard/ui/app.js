@@ -136,6 +136,7 @@
 
     const state = {
         token: '',
+        host: '',
         apps: [],
         activeAppId: null,
         events: [],
@@ -364,9 +365,10 @@
                 throw new Error(`The dashboard returned ${response.status}. Try again.`);
             }
 
-            const apps = await response.json();
+            const data = await response.json();
             state.token = candidate;
-            state.apps = Array.isArray(apps) ? apps : [];
+            state.host = data && typeof data.host === 'string' ? data.host : '';
+            state.apps = data && Array.isArray(data.apps) ? data.apps : (Array.isArray(data) ? data : []);
             storageSet(TOKEN_KEY, candidate);
 
             clearLoginError();
@@ -660,7 +662,7 @@
             state.apps.forEach((app) => {
                 const option = document.createElement('option');
                 option.value = app.app_id;
-                option.textContent = app.name || app.app_id;
+                option.textContent = app.app_id;
                 appSelector.appendChild(option);
             });
             appSelector.disabled = false;
@@ -675,7 +677,7 @@
         const label = app ? app.app_id : '—';
 
         if (appSelector && app) appSelector.value = app.app_id;
-        if (appHeroName) appHeroName.textContent = app ? (app.name || app.app_id) : '—';
+        if (appHeroName) appHeroName.textContent = app ? app.app_id : '—';
         if (debugAppLabel) debugAppLabel.textContent = label;
         if (consoleApp) consoleApp.textContent = label;
         if (settingsAppLabel) settingsAppLabel.textContent = label;
@@ -769,7 +771,7 @@
         overviewAppId.value = app.app_id || '';
         overviewKey.value = app.app_key || '';
         overviewSecret.value = app.app_secret || '';
-        overviewHost.value = app.host || '';
+        overviewHost.value = state.host || '';
         overviewSecret.type = state.secretVisible ? 'text' : 'password';
 
         toggleSecretButton.setAttribute('aria-pressed', String(state.secretVisible));

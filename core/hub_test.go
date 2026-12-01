@@ -301,7 +301,7 @@ func TestGlobalHubRemoveAppHub(t *testing.T) {
 	global.RemoveAppHub("app1")
 	global.RemoveAppHub("app1") // must be idempotent
 
-	if global.GetAppHub("app1") != nil {
+	if global.HasAppHub("app1") {
 		t.Fatal("Expected app hub to be removed")
 	}
 
@@ -323,7 +323,7 @@ func TestGlobalHub(t *testing.T) {
 		t.Errorf("GlobalHub created apps with wrong IDs")
 	}
 
-	retrievedHub := global.GetAppHub("app1")
+	retrievedHub := global.GetOrCreateAppHub("app1")
 	if retrievedHub != hub1 {
 		t.Errorf("Expected to retrieve the same hub instance")
 	}
@@ -487,4 +487,101 @@ func TestAppHubBroadcastToChannel(t *testing.T) {
 	default:
 		t.Errorf("Client full channel should have had initial message")
 	}
+}
+
+func TestSlowConsumerDisconnect(t *testing.T) {
+	hub := NewAppHub("app1", nil)
+	defer hub.Close()
+
+	client := &Client{
+		AppHub:   hub,
+		Send:     make(chan []byte, 1),
+		SocketID: "slow-1",
+	}
+	client.Send <- []byte("fill")
+
+	if ok := client.TrySend([]byte("overflow")); ok {
+		t.Fatal("Expected TrySend to fail when Send buffer is full")
+	}
+	if ok := client.TrySend([]byte("after-close")); ok {
+		t.Fatal("Expected TrySend to fail after client is closed")
+	}
+}
+
+func TestAppHubCloseDrainsQueuedWebhooks(t *testing.T) {
+	disp := &recordingDispatcher{}
+	hub := NewAppHub("app1", disp)
+
+	c := &Client{AppHub: hub, Send: make(chan []byte, 16), SocketID: "c1"}
+	hub.RegisterClient(c)
+	hub.Subscribe(c, "ch-drain", nil)
+
+	hub.Close()
+
+	disp.mu.Lock()
+	events := append([]WebhookEvent(nil), disp.events...)
+	disp.mu.Unlock()
+	var occupied, vacated int
+	for _, ev := range events {
+		if ev.Name == "channel_occupied" && ev.Channel == "ch-drain" {
+			occupied++
+		}
+		if ev.Name == "channel_vacated" && ev.Channel == "ch-drain" {
+			vacated++
+		}
+	}
+	if occupied != 1 || vacated != 1 {
+		t.Fatalf("Expected 1 channel_occupied and 1 channel_vacated after Close, got %d and %d", occupied, vacated)
+	}
+}
+
+func TestPresenceResubscribeSameUserDedupe(t *testing.T) {
+	hub := NewAppHub("app1", nil)
+	defer hub.Close()
+
+	c := &Client{AppHub: hub, Send: make(chan []byte, 16), SocketID: "c1"}
+	hub.RegisterClient(c)
+
+	member := &ChannelMember{UserID: "user-1", UserInfo: json.RawMessage(`{"name":"A"}`)}
+	isNew, accepted := hub.TrySubscribe(c, "presence-room", member)
+	if !accepted || !isNew {
+		t.Fatalf("Expected first subscribe to be accepted and new user, got accepted=%v isNew=%v", accepted, isNew)
+	}
+
+	isNew2, accepted2 := hub.TrySubscribe(c, "presence-room", member)
+	if !accepted2 || isNew2 {
+		t.Fatalf("Expected duplicate subscribe to be accepted and not new user, got accepted=%v isNew=%v", accepted2, isNew2)
+	}
+
+	hub.Unsubscribe(c, "presence-room")
+	if members := hub.GetPresenceMembers("presence-room"); len(members) != 0 {
+		t.Fatalf("Expected 0 presence members after single unsubscribe, got %d", len(members))
+	}
+}
+
+func TestAppHubConcurrency(t *testing.T) {
+	hub := NewAppHub("app1", nil)
+	defer hub.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			c := &Client{
+				AppHub:   hub,
+				Send:     make(chan []byte, 64),
+				SocketID: fmt.Sprintf("sock-%d", id),
+			}
+			hub.RegisterClient(c)
+			ch := fmt.Sprintf("presence-ch-%d", id%3)
+			member := &ChannelMember{UserID: fmt.Sprintf("user-%d", id%4), UserInfo: json.RawMessage(`{}`)}
+			hub.TrySubscribe(c, ch, member)
+			hub.BroadcastToChannel(ch, []byte(`{"event":"ping"}`), "")
+			hub.IsSubscribed(c, ch)
+			hub.Unsubscribe(c, ch)
+			hub.UnregisterClient(c)
+		}(i)
+	}
+	wg.Wait()
 }

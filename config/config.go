@@ -368,15 +368,6 @@ func (m *Manager) GetAppByKey(appKey string) *AppConfig {
 	return m.appsByKey[appKey]
 }
 
-func (m *Manager) GetAllApps() []AppConfig {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if m.config == nil {
-		return nil
-	}
-	return cloneApps(m.config.Apps)
-}
-
 // AddApp adds a new app to the configuration, rebuilds the lookup maps,
 // and persists the updated configuration to disk.
 // If AppKey or AppSecret are empty, they will be auto-generated.

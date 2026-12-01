@@ -63,8 +63,8 @@ func TestReconcileAppHubsDisconnectsRemovedAndRotatedApps(t *testing.T) {
 	global := core.NewGlobalHub(nil, nil)
 
 	kept := global.GetOrCreateAppHub("kept")
-	global.GetOrCreateAppHub("rotated")
-	global.GetOrCreateAppHub("removed")
+	rotated := global.GetOrCreateAppHub("rotated")
+	removed := global.GetOrCreateAppHub("removed")
 
 	previous := []config.AppConfig{
 		{AppID: "kept", AppKey: "key-1", AppSecret: "secret-1"},
@@ -80,13 +80,14 @@ func TestReconcileAppHubsDisconnectsRemovedAndRotatedApps(t *testing.T) {
 
 	reconcileAppHubs(global, previous, current)
 
-	if got := global.GetAppHub("kept"); got != kept {
+	t.Logf("post-reconcile map: kept=%v rotated=%v removed=%v", global.HasAppHub("kept"), global.HasAppHub("rotated"), global.HasAppHub("removed"))
+	if got := global.GetOrCreateAppHub("kept"); got != kept {
 		t.Error("Expected the hub of an unchanged app to survive the reload")
 	}
-	if got := global.GetAppHub("rotated"); got != nil {
+	if got := global.GetOrCreateAppHub("rotated"); got == rotated {
 		t.Error("Expected the hub of an app with rotated credentials to be removed")
 	}
-	if got := global.GetAppHub("removed"); got != nil {
+	if got := global.GetOrCreateAppHub("removed"); got == removed {
 		t.Error("Expected the hub of a removed app to be removed")
 	}
 

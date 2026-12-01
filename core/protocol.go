@@ -34,15 +34,6 @@ func MarshalEvent(event, channel string, data json.RawMessage, userID string) []
 	return frame
 }
 
-// EncodeData returns v as raw JSON.
-func EncodeData(v any) json.RawMessage {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return json.RawMessage(`null`)
-	}
-	return data
-}
-
 // EncodeDataString JSON-encodes v and then wraps the result in a JSON string,
 // matching Pusher's convention that event data is a serialized JSON string.
 func EncodeDataString(v any) json.RawMessage {

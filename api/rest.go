@@ -151,8 +151,10 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 
 	metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
 
-	for _, channel := range channels {
-		a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, payload.Data)
+	if a.globalHub.Debugger.HasSubscribers(appID) {
+		for _, channel := range channels {
+			a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, payload.Data)
+		}
 	}
 
 	// Respond with success

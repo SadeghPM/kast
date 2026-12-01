@@ -49,6 +49,10 @@ func (n *NotifierAdapter) Notify(appID, eventType, socketID, channel, event, dat
 	})
 }
 
+func (n *NotifierAdapter) HasSubscribers(appID string) bool {
+	return n.observer.HasSubscribers(appID)
+}
+
 // Compile-time interface check.
 var _ core.DebugNotifier = (*NotifierAdapter)(nil)
 
@@ -290,18 +294,9 @@ func NewServer(observer *Observer, manager *config.Manager, hub *core.GlobalHub)
 	}
 }
 
-func (s *Server) Start(ctx context.Context) {
-	cfg := s.configManager.GetConfig()
-	port := cfg.DashboardPort
-	if port == "" {
-		port = "5174"
-	}
-
+func (s *Server) handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 
-	// The admin token is only accepted via the Authorization header. Passing
-	// it in a query string leaks it into access logs, browser history and
-	// Referer headers, so ?token= is deliberately not supported anywhere.
 	authMiddleware := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			token := s.configManager.GetConfig().AdminToken
@@ -330,42 +325,53 @@ func (s *Server) Start(ctx context.Context) {
 	}
 
 	mux.HandleFunc("/api/apps", authMiddleware(s.handleAppsRouter))
-	// /ws does its own authorization and only accepts a one-time ticket
-	// issued via POST /api/ticket; the long-lived token never appears in URLs.
 	mux.HandleFunc("/ws", s.handleWebSocket)
 	mux.HandleFunc("/api/trigger", authMiddleware(s.handleTrigger))
 	mux.HandleFunc("/api/ticket", authMiddleware(s.handleTicket))
-	// Liveness probe for the UI and uptime monitors. Keep it minimal: no port,
-	// host or other deployment details are exposed to unauthenticated callers.
 	mux.HandleFunc("/api/health", s.handleHealth)
 	uiContent, err := fs.Sub(uiFS, "ui")
 	if err != nil {
-		slog.Error("Failed to load dashboard UI assets", "error", err)
-		return
+		return nil, err
 	}
 
-	// /admin serves the control room. The landing page lives at /.
 	mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, uiContent, "admin.html")
 	})
 	mux.HandleFunc("/admin/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin", http.StatusFound)
 	})
-	mux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/admin", http.StatusFound)
-	})
-	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/admin", http.StatusFound)
+
+	fileServer := http.FileServer(http.FS(uiContent))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.ServeFileFS(w, r, uiContent, "admin.html")
+			return
+		}
+		fileServer.ServeHTTP(w, r)
 	})
 
-	mux.Handle("/", http.FileServer(http.FS(uiContent)))
+	return securityHeaders(mux), nil
+}
+
+func (s *Server) Start(ctx context.Context) {
+	cfg := s.configManager.GetConfig()
+	port := cfg.DashboardPort
+	if port == "" {
+		port = "5174"
+	}
+
+	handler, err := s.handler()
+	if err != nil {
+		slog.Error("Failed to load dashboard UI assets", "error", err)
+		return
+	}
 
 	addr := fmt.Sprintf(":%s", port)
 	slog.Info("Starting Dashboard server", "addr", addr)
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           securityHeaders(mux),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -431,28 +437,29 @@ func (s *Server) handleAppsRouter(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func appResponse(app config.AppConfig, host string) map[string]interface{} {
+func appResponse(app config.AppConfig) map[string]interface{} {
 	return map[string]interface{}{
 		"app_id":          app.AppID,
-		"name":            app.AppID,
 		"app_key":         app.AppKey,
 		"app_secret":      app.AppSecret,
 		"allowed_origins": app.AllowedOrigins,
 		"webhooks":        app.Webhooks,
-		"host":            host,
 	}
 }
 
 func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 	cfg := s.configManager.GetConfig()
-	apps := make([]map[string]interface{}, 0)
+	apps := make([]map[string]interface{}, 0, len(cfg.Apps))
 
 	for _, app := range cfg.Apps {
-		apps = append(apps, appResponse(app, cfg.Host))
+		apps = append(apps, appResponse(app))
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(apps)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"host": cfg.Host,
+		"apps": apps,
+	})
 }
 
 type CreateAppRequest struct {
@@ -497,7 +504,7 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(appResponse(*created, s.configManager.GetConfig().Host))
+	json.NewEncoder(w).Encode(appResponse(*created))
 }
 
 type UpdateAppRequest struct {
@@ -539,7 +546,7 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(appResponse(*updated, s.configManager.GetConfig().Host))
+	json.NewEncoder(w).Encode(appResponse(*updated))
 }
 
 func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {

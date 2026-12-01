@@ -1,5 +1,4 @@
-main
-pusher-server
 pusher-clone
 pusher-server-go
 /config.yaml
+.DS_Store

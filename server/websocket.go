@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -123,6 +124,36 @@ type Server struct {
 	configManager *config.Manager
 }
 
+// allowedOriginsKey is a request-context key for the per-connection list of
+// allowed Origins. It is set once in HandleWebSocket so the single shared
+// upgrader can enforce origin checks without being reallocated per
+// connection.
+type allowedOriginsKey struct{}
+
+// wsUpgrader is shared by every WebSocket connection. The origin check reads
+// per-app allowed origins from the request context, so the value can be
+// updated per connection without allocating a new Upgrader each time.
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  1024,
+	WriteBufferSize: 1024,
+	CheckOrigin: func(r *http.Request) bool {
+		origins, ok := r.Context().Value(allowedOriginsKey{}).([]string)
+		if !ok || len(origins) == 0 {
+			return true
+		}
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true
+		}
+		for _, allowed := range origins {
+			if allowed == "*" || allowed == origin {
+				return true
+			}
+		}
+		return false
+	},
+}
+
 func NewServer(globalHub *core.GlobalHub, manager *config.Manager) *Server {
 	return &Server{
 		globalHub:     globalHub,
@@ -138,27 +169,11 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey 
 		return
 	}
 
-	upgrader := websocket.Upgrader{
-		ReadBufferSize:  1024,
-		WriteBufferSize: 1024,
-		CheckOrigin: func(r *http.Request) bool {
-			origin := r.Header.Get("Origin")
-			if origin == "" {
-				return true
-			}
-			if len(appCfg.AllowedOrigins) == 0 {
-				return true
-			}
-			for _, allowed := range appCfg.AllowedOrigins {
-				if allowed == "*" || allowed == origin {
-					return true
-				}
-			}
-			return false
-		},
-	}
-
-	conn, err := upgrader.Upgrade(w, r, nil)
+	// The shared upgrader reads allowed origins from the request context,
+	// set once below, so a single Upgrader serves every connection without
+	// being reallocated per connection.
+	r = r.WithContext(context.WithValue(r.Context(), allowedOriginsKey{}, appCfg.AllowedOrigins))
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		slog.Error("WebSocket upgrade failed", "error", err)
 		s.globalHub.Debugger.Notify(appCfg.AppID, "connection_error", "", "", "WebSocket upgrade failed", err.Error())
@@ -170,14 +185,6 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey 
 
 	client := core.NewClient(appHub, conn, socketID)
 	appHub.RegisterClient(client)
-
-	cfg := s.configManager.GetConfig()
-	if cfg != nil && cfg.Debug {
-		slog.Debug("Client connected",
-			"app_id", appCfg.AppID,
-			"socket_id", socketID,
-		)
-	}
 
 	establishedPayload := core.MarshalEvent(
 		"pusher:connection_established",
@@ -212,13 +219,6 @@ func (s *Server) readPump(client *core.Client, appKey string) {
 
 		s.globalHub.Debugger.Notify(client.AppHub.AppID(), "disconnection", client.SocketID, "", "", "")
 
-		cfg := s.configManager.GetConfig()
-		if cfg != nil && cfg.Debug {
-			slog.Debug("Client disconnected",
-				"app_id", client.AppHub.AppID(),
-				"socket_id", client.SocketID,
-			)
-		}
 	}()
 
 	client.Conn.SetReadLimit(maxMessageSize)
@@ -300,22 +300,13 @@ func (s *Server) writePump(client *core.Client) {
 	}
 }
 
-func (s *Server) handlePing(client *core.Client, debug bool) {
-	if debug {
-		slog.Debug("Ping received",
-			"app_id", client.AppHub.AppID(),
-			"socket_id", client.SocketID,
-			"event", "pusher:ping",
-		)
-	}
+func (s *Server) handlePing(client *core.Client) {
 	// TrySend disconnects a stalled client instead of blocking the read pump
 	// behind a full send buffer.
 	client.TrySend(core.MarshalEvent("pusher:pong", "", core.EncodeDataString(struct{}{}), ""))
 }
 
 func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey string) {
-	cfg := s.configManager.GetConfig()
-	debug := cfg != nil && cfg.Debug
 	appCfg := s.configManager.GetAppByKey(appKey)
 	if appCfg == nil {
 		// The app was removed or its key was rotated while this connection was
@@ -420,25 +411,6 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 	if !accepted {
 		s.sendError(client, errorCodeOverCapacity, "Presence channel is full.")
 		return
-	}
-
-	if debug {
-		if isPresence && member != nil {
-			slog.Debug("User subscribed to presence channel",
-				"app_id", client.AppHub.AppID(),
-				"channel", subData.Channel,
-				"socket_id", client.SocketID,
-				"event", "pusher:subscribe",
-				"user_id", member.UserID,
-			)
-		} else {
-			slog.Debug("Client subscribed to channel",
-				"app_id", client.AppHub.AppID(),
-				"channel", subData.Channel,
-				"socket_id", client.SocketID,
-				"event", "pusher:subscribe",
-			)
-		}
 	}
 
 	s.globalHub.Debugger.Notify(client.AppHub.AppID(), "subscription", client.SocketID, subData.Channel, "", "")
@@ -549,7 +521,7 @@ func (s *Server) sendPresenceSubscriptionSuccess(client *core.Client, channel st
 	client.TrySend(successPayload)
 }
 
-func (s *Server) handleUnsubscribe(client *core.Client, event PusherEvent, debug bool) {
+func (s *Server) handleUnsubscribe(client *core.Client, event PusherEvent) {
 	var unsubData PusherUnsubscribeData
 
 	// Accept both the double-encoded string and a plain object, like
@@ -572,18 +544,11 @@ func (s *Server) handleUnsubscribe(client *core.Client, event PusherEvent, debug
 			return
 		}
 		client.AppHub.Unsubscribe(client, unsubData.Channel)
-		if debug {
-			slog.Debug("Client unsubscribed from channel",
-				"app_id", client.AppHub.AppID(),
-				"channel", unsubData.Channel,
-				"socket_id", client.SocketID,
-				"event", "pusher:unsubscribe",
-			)
-		}
+
 	}
 }
 
-func (s *Server) handleClientEvent(client *core.Client, event PusherEvent, debug bool) {
+func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 	if !strings.HasPrefix(event.Event, "client-") {
 		return
 	}
@@ -616,28 +581,11 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent, debug
 	isPresence := strings.HasPrefix(channelName, "presence-")
 
 	if isPrivate || isPresence {
-		isSubscribed := false
-		var member *core.ChannelMember
-
-		client.AppHub.RLockChannels(func(channels map[string]map[*core.Client]*core.ChannelMember) {
-			if subscribers, ok := channels[channelName]; ok {
-				if m, ok := subscribers[client]; ok {
-					isSubscribed = true
-					member = m
-				}
-			}
-		})
+		member, isSubscribed := client.AppHub.IsSubscribed(client, channelName)
 
 		if isSubscribed {
-			s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
-
-			if debug {
-				slog.Debug("Client event triggered",
-					"app_id", client.AppHub.AppID(),
-					"channel", channelName,
-					"socket_id", client.SocketID,
-					"event", event.Event,
-				)
+			if s.globalHub.Debugger.HasSubscribers(client.AppHub.AppID()) {
+				s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
 			}
 
 			userID := ""
@@ -651,9 +599,6 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent, debug
 }
 
 func (s *Server) handleMessage(client *core.Client, message []byte, appKey string) {
-	cfg := s.configManager.GetConfig()
-	debug := cfg != nil && cfg.Debug
-
 	var event PusherEvent
 	if err := json.Unmarshal(message, &event); err != nil {
 		slog.Error("Invalid JSON received",
@@ -667,13 +612,13 @@ func (s *Server) handleMessage(client *core.Client, message []byte, appKey strin
 
 	switch event.Event {
 	case "pusher:ping":
-		s.handlePing(client, debug)
+		s.handlePing(client)
 	case "pusher:subscribe":
 		s.handleSubscribe(client, event, appKey)
 	case "pusher:unsubscribe":
-		s.handleUnsubscribe(client, event, debug)
+		s.handleUnsubscribe(client, event)
 	default:
-		s.handleClientEvent(client, event, debug)
+		s.handleClientEvent(client, event)
 	}
 }
 

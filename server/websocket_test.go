@@ -1257,7 +1257,7 @@ func TestClientEventRateLimit(t *testing.T) {
 		Data:    json.RawMessage(`{}`),
 	}
 	for i := 0; i < core.ClientEventLimit+1; i++ {
-		s.handleClientEvent(client, event, false)
+		s.handleClientEvent(client, event)
 	}
 
 	if got := len(receiver.Send); got != core.ClientEventLimit {

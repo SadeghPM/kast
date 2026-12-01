@@ -28,9 +28,11 @@ type Client struct {
 	ClientEventWindowStart time.Time
 	ClientEventCount       int
 
-	// channelCount is the number of channels this client is subscribed to.
-	// It is guarded by the owning AppHub's mutex.
-	channelCount int
+	// channels is the set of channels this client is subscribed to. It is
+	// guarded by the owning AppHub's mutex. Keeping the set on the client
+	// lets UnregisterClient remove exactly its channels instead of scanning
+	// every channel in the hub.
+	channels map[string]struct{}
 }
 
 func NewClient(appHub *AppHub, conn *websocket.Conn, socketID string) *Client {
@@ -39,6 +41,7 @@ func NewClient(appHub *AppHub, conn *websocket.Conn, socketID string) *Client {
 		Conn:     conn,
 		Send:     make(chan []byte, 256),
 		SocketID: socketID,
+		channels: make(map[string]struct{}),
 	}
 }
 

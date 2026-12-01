@@ -63,6 +63,14 @@ func (o *Observer) Subscribe(appID string) chan DebugEvent {
 	return ch
 }
 
+// HasSubscribers reports whether the observer has any subscribers for appID.
+func (o *Observer) HasSubscribers(appID string) bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	_, ok := o.subscribers[appID]
+	return ok
+}
+
 // Unsubscribe removes a previously subscribed channel.
 func (o *Observer) Unsubscribe(appID string, ch chan DebugEvent) {
 	o.mu.Lock()
