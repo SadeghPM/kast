@@ -3,9 +3,6 @@ package webhook
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -153,7 +150,7 @@ func (d *Dispatcher) Dispatch(appID string, events []core.WebhookEvent) {
 		return
 	}
 
-	signature := generateSignature(appCfg.AppSecret, body)
+	signature := core.SignHMACSHA256Hex(appCfg.AppSecret, body)
 
 	for _, webhookURL := range appCfg.Webhooks {
 		d.enqueue(webhookTask{
@@ -314,10 +311,4 @@ func (d *Dispatcher) sendWebhookAttempt(task webhookTask, finalAttempt bool) (re
 		}
 	}
 	return shouldRetry, false
-}
-
-func generateSignature(secret string, data []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(data)
-	return hex.EncodeToString(mac.Sum(nil))
 }

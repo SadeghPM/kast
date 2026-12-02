@@ -66,8 +66,8 @@ func (n *NotifierAdapter) HasSubscribers(appID string) bool {
 var _ core.DebugNotifier = (*NotifierAdapter)(nil)
 
 const (
-	// wsTicketTTL is how long a dashboard WebSocket ticket stays valid.
-	wsTicketTTL = 30 * time.Second
+	wsTicketTTL  = 30 * time.Second
+	maxWSTickets = 1000
 
 	// authMaxFailures / authFailureWindow / authLockout bound online guessing
 	// of the admin token. After too many bad tokens from one IP, that IP is
@@ -111,23 +111,11 @@ func newAuthThrottle() *authThrottle {
 	return &authThrottle{states: make(map[string]*authState)}
 }
 
-func (a *authThrottle) isLocked(ip string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.isLockedLocked(ip, time.Now())
-}
-
 // isLockedLocked reports whether ip is currently locked out. Must be called
 // with a.mu held.
 func (a *authThrottle) isLockedLocked(ip string, now time.Time) bool {
 	state := a.states[ip]
 	return state != nil && !state.lockedUntil.IsZero() && now.Before(state.lockedUntil)
-}
-
-func (a *authThrottle) recordFailure(ip string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.recordFailureLocked(ip, time.Now())
 }
 
 // recordFailureLocked records a failed attempt. Must be called with a.mu held.
@@ -200,12 +188,6 @@ func (a *authThrottle) pruneLocked(now time.Time) {
 			break
 		}
 	}
-}
-
-func (a *authThrottle) clear(ip string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	delete(a.states, ip)
 }
 
 // peerIP extracts the peer address from RemoteAddr (ignoring the port).
@@ -460,6 +442,18 @@ func appResponse(app config.AppConfig) map[string]interface{} {
 	}
 }
 
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		slog.Error("Failed to marshal JSON response", "error", err)
+		http.Error(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
 func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 	cfg := s.configManager.GetConfig()
 	apps := make([]map[string]interface{}, 0, len(cfg.Apps))
@@ -468,8 +462,7 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 		apps = append(apps, appResponse(app))
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"host": cfg.Host,
 		"apps": apps,
 	})
@@ -515,9 +508,7 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(appResponse(*created))
+	writeJSON(w, http.StatusCreated, appResponse(*created))
 }
 
 type UpdateAppRequest struct {
@@ -558,8 +549,7 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(appResponse(*updated))
+	writeJSON(w, http.StatusOK, appResponse(*updated))
 }
 
 func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
@@ -598,9 +588,7 @@ func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 	// Catch any connection that raced in while the old hub was being closed.
 	s.globalHub.RemoveAppHub(req.AppID)
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "app_id": req.AppID})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "app_id": req.AppID})
 }
 
 // handleTicket issues a one-time, short-lived ticket for opening the /ws
@@ -620,13 +608,17 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	ticket := hex.EncodeToString(buf)
 
 	s.ticketsMu.Lock()
-	s.purgeExpiredTicketsLocked(time.Now())
-	s.tickets[ticket] = time.Now().Add(wsTicketTTL)
+	now := time.Now()
+	s.purgeExpiredTicketsLocked(now)
+	if len(s.tickets) >= maxWSTickets {
+		s.ticketsMu.Unlock()
+		http.Error(w, "Too many pending WebSocket tickets", http.StatusTooManyRequests)
+		return
+	}
+	s.tickets[ticket] = now.Add(wsTicketTTL)
 	s.ticketsMu.Unlock()
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]any{"ticket": ticket})
+	writeJSON(w, http.StatusCreated, map[string]any{"ticket": ticket})
 }
 
 // purgeExpiredTicketsLocked drops stale tickets. Must be called with
@@ -816,14 +808,24 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	case string:
 		dataStr = v
 	default:
-		b, _ := json.Marshal(v)
+		b, err := json.Marshal(v)
+		if err != nil {
+			http.Error(w, "Invalid data", http.StatusBadRequest)
+			return
+		}
 		dataStr = string(b)
 	}
 
-	appHub := s.globalHub.GetOrCreateAppHub(req.AppID)
-	escapedData, _ := json.Marshal(dataStr)
-	message := core.MarshalEvent(req.Event, req.Channel, escapedData, "")
-	appHub.BroadcastToChannel(req.Channel, message, "")
+	if s.globalHub.HasAppHub(req.AppID) {
+		appHub := s.globalHub.GetOrCreateAppHub(req.AppID)
+		escapedData, err := json.Marshal(dataStr)
+		if err != nil {
+			http.Error(w, "Invalid data", http.StatusBadRequest)
+			return
+		}
+		message := core.MarshalEvent(req.Event, req.Channel, escapedData, "")
+		appHub.BroadcastToChannel(req.Channel, message, "")
+	}
 	s.globalHub.Debugger.Notify(req.AppID, "api_message", "", req.Channel, req.Event, dataStr)
 
 	w.WriteHeader(http.StatusOK)

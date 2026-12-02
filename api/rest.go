@@ -3,7 +3,6 @@ package api
 import (
 	"crypto/hmac"
 	"crypto/md5"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -74,7 +73,8 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		if _, ok := err.(*http.MaxBytesError); ok {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
 			http.Error(w, "Payload too large", http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -164,7 +164,7 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 	)
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{}`))
+	_, _ = w.Write([]byte(`{}`))
 }
 
 // authenticateRequest verifies the Pusher REST API request signature using the
@@ -227,9 +227,7 @@ func authenticateRequestAt(r *http.Request, body []byte, appCfg *config.AppConfi
 
 	stringToSign := fmt.Sprintf("%s\n%s\n%s", r.Method, r.URL.Path, queryParams)
 
-	mac := hmac.New(sha256.New, []byte(appCfg.AppSecret))
-	mac.Write([]byte(stringToSign))
-	expectedSignature := mac.Sum(nil)
+	expectedSignature := core.SignHMACSHA256(appCfg.AppSecret, []byte(stringToSign))
 
 	providedSignature, err := hex.DecodeString(authSignature)
 	if err != nil {

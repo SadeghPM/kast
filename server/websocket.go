@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -305,7 +303,7 @@ func (s *Server) writePump(client *core.Client) {
 func (s *Server) handlePing(client *core.Client) {
 	// TrySend disconnects a stalled client instead of blocking the read pump
 	// behind a full send buffer.
-	client.TrySend(core.MarshalEvent("pusher:pong", "", core.EncodeDataString(struct{}{}), ""))
+	client.TrySend(core.MarshalEvent("pusher:pong", "", json.RawMessage(`"{}"`), ""))
 }
 
 func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey string) {
@@ -401,7 +399,7 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 		successPayload := core.MarshalEvent(
 			"pusher_internal:subscription_succeeded",
 			subData.Channel,
-			core.EncodeDataString(struct{}{}),
+			json.RawMessage(`"{}"`),
 			"",
 		)
 		client.TrySend(successPayload)
@@ -421,7 +419,7 @@ func (s *Server) verifySubscriptionSignature(client *core.Client, subData Pusher
 	if isPresence {
 		toSign = fmt.Sprintf("%s:%s:%s", client.SocketID, subData.Channel, subData.ChannelData)
 	}
-	expectedSig := generateSignature(appSecret, toSign)
+	expectedSig := core.SignHMACSHA256Hex(appSecret, []byte(toSign))
 
 	authParts := strings.Split(subData.Auth, ":")
 	if len(authParts) != 2 || authParts[0] != appKey || !hmac.Equal([]byte(authParts[1]), []byte(expectedSig)) {
@@ -591,10 +589,4 @@ func (s *Server) handleMessage(client *core.Client, message []byte, appKey strin
 	default:
 		s.handleClientEvent(client, event)
 	}
-}
-
-func generateSignature(secret, data string) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(data))
-	return hex.EncodeToString(mac.Sum(nil))
 }

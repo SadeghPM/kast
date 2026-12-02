@@ -1,6 +1,11 @@
 package core
 
-import "encoding/json"
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+)
 
 // Event is a Pusher protocol event frame. Data is kept as raw JSON so callers
 // can either preserve a client-provided payload or send a JSON-encoded string,
@@ -47,4 +52,14 @@ func EncodeDataString(v any) json.RawMessage {
 		return json.RawMessage(`"{}"`)
 	}
 	return encoded
+}
+
+func SignHMACSHA256(secret string, data []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(data)
+	return mac.Sum(nil)
+}
+
+func SignHMACSHA256Hex(secret string, data []byte) string {
+	return hex.EncodeToString(SignHMACSHA256(secret, data))
 }

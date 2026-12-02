@@ -152,21 +152,17 @@ func TestClientIPTrustsForwardedForOnlyFromProxy(t *testing.T) {
 
 func TestAuthThrottleLocksAfterFailures(t *testing.T) {
 	guard := newAuthThrottle()
+	const expected = "valid-admin-token"
 	for i := 0; i < authMaxFailures; i++ {
-		if guard.isLocked("192.0.2.10") {
-			t.Fatal("Locked out too early")
+		if got := guard.authorize("192.0.2.10", "wrong", expected); got != authRejected {
+			t.Fatalf("Attempt %d: got %v, want authRejected", i+1, got)
 		}
-		guard.recordFailure("192.0.2.10")
 	}
-	if !guard.isLocked("192.0.2.10") {
-		t.Error("Expected the IP to be locked after repeated failures")
+	if got := guard.authorize("192.0.2.10", "wrong", expected); got != authLockedOut {
+		t.Errorf("Expected the IP to be locked after repeated failures, got %v", got)
 	}
-	if guard.isLocked("192.0.2.11") {
-		t.Error("Other IPs must not be affected")
-	}
-	guard.clear("192.0.2.10")
-	if guard.isLocked("192.0.2.10") {
-		t.Error("Expected a successful login to clear the lock")
+	if got := guard.authorize("192.0.2.11", expected, expected); got != authAllowed {
+		t.Errorf("Other IPs must not be affected, got %v", got)
 	}
 }
 

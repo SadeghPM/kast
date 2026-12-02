@@ -156,11 +156,24 @@ func main() {
 
 		var reloadTimer *time.Timer
 		var reloadC <-chan time.Time
-		scheduleReload := func() {
+		defer func() {
 			if reloadTimer != nil {
 				reloadTimer.Stop()
 			}
-			reloadTimer = time.NewTimer(200 * time.Millisecond)
+		}()
+		scheduleReload := func() {
+			if reloadTimer == nil {
+				reloadTimer = time.NewTimer(200 * time.Millisecond)
+				reloadC = reloadTimer.C
+				return
+			}
+			if !reloadTimer.Stop() {
+				select {
+				case <-reloadTimer.C:
+				default:
+				}
+			}
+			reloadTimer.Reset(200 * time.Millisecond)
 			reloadC = reloadTimer.C
 		}
 
@@ -229,6 +242,7 @@ func main() {
 	go func() {
 		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("Metrics ListenAndServe failed", "error", err)
+			stop()
 		}
 	}()
 

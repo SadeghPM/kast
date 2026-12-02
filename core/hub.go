@@ -259,7 +259,7 @@ func (h *AppHub) removeClientFromChannel(client *Client, channel string) {
 	// produces member_removed. The per-user connection count makes that an
 	// O(1) lookup instead of a scan over every remaining member.
 	if member != nil && h.removePresenceUserLocked(channel, member.UserID) {
-		h.broadcastMemberRemovedLocked(channel, member.UserID)
+		h.broadcastMemberRemovedLocked(channel, member.UserID, "")
 	}
 
 	if len(subscribers) == 0 {
@@ -295,14 +295,14 @@ func (h *AppHub) removePresenceUserLocked(channel, userID string) bool {
 
 // broadcastMemberRemovedLocked enqueues the presence event and webhook for a
 // user that has just left the channel. It must be called with h.mu held.
-func (h *AppHub) broadcastMemberRemovedLocked(channel, userID string) {
+func (h *AppHub) broadcastMemberRemovedLocked(channel, userID, excludeSocketID string) {
 	payload := MarshalEvent(
 		"pusher_internal:member_removed",
 		channel,
 		EncodeDataString(map[string]string{"user_id": userID}),
 		"",
 	)
-	h.BroadcastToChannelAsync(channel, payload, "")
+	h.broadcastToChannelLocked(channel, payload, excludeSocketID)
 
 	h.DispatchWebhook([]WebhookEvent{
 		{
@@ -364,7 +364,7 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 
 	if member != nil && alreadySubscribed && existing != nil && existing.UserID != member.UserID {
 		if h.removePresenceUserLocked(channel, existing.UserID) {
-			h.broadcastMemberRemovedLocked(channel, existing.UserID)
+			h.broadcastMemberRemovedLocked(channel, existing.UserID, client.SocketID)
 		}
 	}
 
