@@ -3,12 +3,12 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /pusher-clone .
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /kast .
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates
-COPY --from=builder /pusher-clone /usr/local/bin/pusher-clone
+COPY --from=builder /kast /usr/local/bin/kast
 WORKDIR /app
 EXPOSE 6001 5174 9601
-ENTRYPOINT ["/usr/local/bin/pusher-clone"]
+ENTRYPOINT ["/usr/local/bin/kast"]
 CMD ["-config", "/app/config.yaml"]

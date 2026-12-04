@@ -1,4 +1,4 @@
-module pusher-clone
+module kast
 
 go 1.24.3
 

@@ -6,10 +6,10 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"pusher-clone/api"
-	"pusher-clone/config"
-	"pusher-clone/core"
-	"pusher-clone/server"
+	"kast/internal/api"
+	"kast/internal/config"
+	"kast/internal/core"
+	"kast/internal/ws"
 )
 
 func newTestMux() *http.ServeMux {
@@ -21,7 +21,7 @@ func newTestMux() *http.ServeMux {
 	})
 	hub := core.NewGlobalHub(nil, nil)
 	return newRootMux(
-		server.NewServer(hub, manager),
+		ws.NewServer(hub, manager),
 		api.NewAPI(hub, manager),
 		manager,
 	)

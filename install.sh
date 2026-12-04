@@ -22,7 +22,7 @@ for arg in "$@"; do
   esac
 done
 
-echo -e "${GREEN}Starting Pusher Clone Installation...${NC}"
+echo -e "${GREEN}Starting Kast Installation...${NC}"
 
 # 1. Check for root
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
@@ -33,7 +33,7 @@ if [ -t 0 ]; then
   PROMPT_FD=0
 elif exec 3</dev/tty 2>/dev/null; then
   PROMPT_FD=3
-elif [ "${UPDATE_MODE}" -eq 1 ] && [ -f "/opt/pusher-clone/config.yaml" ]; then
+elif [ "${UPDATE_MODE}" -eq 1 ] && [ -f "/opt/kast/config.yaml" ]; then
   PROMPT_FD=""
 else
   die "This installer requires an interactive terminal."
@@ -54,11 +54,11 @@ case "${ARCH}" in
     ;;
 esac
 
-REPO="SadeghPM/pusher-server-go"
-INSTALL_DIR="/opt/pusher-clone"
-USER="pusher-clone"
-GROUP="pusher-clone"
-SERVICE_NAME="pusher-clone"
+REPO="SadeghPM/kast"
+INSTALL_DIR="/opt/kast"
+USER="kast"
+GROUP="kast"
+SERVICE_NAME="kast"
 CONFIG_FILE="${INSTALL_DIR}/config.yaml"
 
 # 3. Stop an existing installation so port checks do not see our own service.
@@ -105,16 +105,18 @@ if [ -n "${LATEST_RELEASE_URL}" ]; then
   trap - EXIT
 else
   echo -e "${YELLOW}No release archive found; looking for a locally built binary...${NC}"
-  if [ -f "./pusher-clone" ]; then
-    install -m 0755 "./pusher-clone" "${INSTALL_DIR}/pusher-clone"
+  if [ -f "./kast" ]; then
+    install -m 0755 "./kast" "${INSTALL_DIR}/kast"
+  elif [ -f "./pusher-clone" ]; then
+    install -m 0755 "./pusher-clone" "${INSTALL_DIR}/kast"
   elif [ -f "./pusher-server-go" ]; then
-    install -m 0755 "./pusher-server-go" "${INSTALL_DIR}/pusher-clone"
+    install -m 0755 "./pusher-server-go" "${INSTALL_DIR}/kast"
   else
-    die "pusher-clone binary not found. Compile it first with 'go build .'."
+    die "kast binary not found. Compile it first with 'go build .'."
   fi
 fi
 
-chmod +x "${INSTALL_DIR}/pusher-clone"
+chmod +x "${INSTALL_DIR}/kast"
 
 # 7. Generate YAML config
 echo ""
@@ -251,7 +253,7 @@ SERVICE_FILE="$(mktemp)"
 trap 'rm -f "${SERVICE_FILE}"' EXIT
 cat <<SVC_EOF >"${SERVICE_FILE}"
 [Unit]
-Description=Pusher Clone Server
+Description=Kast Server
 After=network.target
 
 [Service]
@@ -259,7 +261,7 @@ Type=simple
 User=${USER}
 Group=${GROUP}
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=${INSTALL_DIR}/pusher-clone
+ExecStart=${INSTALL_DIR}/kast
 Restart=always
 RestartSec=5
 NoNewPrivileges=true

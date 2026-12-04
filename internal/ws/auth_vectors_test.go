@@ -1,9 +1,9 @@
-package server
+package ws
 
 import (
 	"testing"
 
-	"pusher-clone/core"
+	"kast/internal/core"
 )
 
 const officialTestSecret = "7ad3773142a6692b25b8"

@@ -1,21 +1,21 @@
-<h1 align="center">Pusher Server Go</h1>
+<h1 align="center">Kast</h1>
 
 <p align="center">
   A lightweight, high-performance, in-memory, multi-tenant Pusher server alternative written in Go. Designed to be fully compatible with Laravel's broadcasting system using the standard Pusher Protocol v7.
 </p>
 
 <p align="center">
-  <a href="https://github.com/SadeghPM/pusher-server-go/actions"><img src="https://img.shields.io/github/actions/workflow/status/SadeghPM/pusher-server-go/release.yml?branch=main&style=flat-square&color=FF2D20" alt="Build Status"></a>
-  <a href="https://github.com/SadeghPM/pusher-server-go/releases"><img src="https://img.shields.io/github/v/release/SadeghPM/pusher-server-go?style=flat-square&color=FF2D20" alt="Latest Release"></a>
+  <a href="https://github.com/SadeghPM/kast/actions"><img src="https://img.shields.io/github/actions/workflow/status/SadeghPM/kast/release.yml?branch=main&style=flat-square&color=FF2D20" alt="Build Status"></a>
+  <a href="https://github.com/SadeghPM/kast/releases"><img src="https://img.shields.io/github/v/release/SadeghPM/kast?style=flat-square&color=FF2D20" alt="Latest Release"></a>
   <a href="https://golang.org"><img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go Version"></a>
-  <a href="https://github.com/SadeghPM/pusher-server-go/blob/main/LICENSE"><img src="https://img.shields.io/github/license/SadeghPM/pusher-server-go?style=flat-square&color=FF2D20" alt="License"></a>
+  <a href="https://github.com/SadeghPM/kast/blob/main/LICENSE"><img src="https://img.shields.io/github/license/SadeghPM/kast?style=flat-square&color=FF2D20" alt="License"></a>
 </p>
 
 ---
 
-## About Pusher Server Go
+## About Kast
 
-Pusher Server Go is a self-hosted, drop-in replacement for Pusher or Laravel Reverb. It handles real-time broadcasting for Laravel applications with zero external dependencies and very low resource usage.
+Kast is a self-hosted, drop-in replacement for Pusher or Laravel Reverb. It handles real-time broadcasting for Laravel applications with zero external dependencies and very low resource usage.
 
 By using Go's lightweight concurrency model, this server can handle thousands of concurrent WebSocket connections efficiently, making it ideal for both small projects and high-traffic production applications.
 
@@ -34,24 +34,24 @@ By using Go's lightweight concurrency model, this server can handle thousands of
 
 ### Method 1: Automatic Installer (Recommended)
 
-To download, configure, and install Pusher Server Go as a systemd service on Linux, run the following command:
+To download, configure, and install Kast as a systemd service on Linux, run the following command:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/SadeghPM/pusher-server-go/main/install.sh | sudo bash
+curl -sSL https://raw.githubusercontent.com/SadeghPM/kast/main/install.sh | sudo bash
 ```
 
-The script installs the latest Linux x86_64 or arm64 release, prompts you for configuration details (including the public Pusher URL), creates a `config.yaml` file under `/opt/pusher-clone/config.yaml`, and sets up a systemd service to run it. The downloaded archive is verified against the release's `checksums.txt` with SHA-256 before it is extracted. Only the Pusher port is opened in the firewall; the dashboard and metrics ports are left closed so they can be reached through an SSH tunnel or a reverse proxy. On other platforms, build from source with `go build .`.
+The script installs the latest Linux x86_64 or arm64 release, prompts you for configuration details (including the public Pusher URL), creates a `config.yaml` file under `/opt/kast/config.yaml`, and sets up a systemd service to run it. The downloaded archive is verified against the release's `checksums.txt` with SHA-256 before it is extracted. Only the Pusher port is opened in the firewall; the dashboard and metrics ports are left closed so they can be reached through an SSH tunnel or a reverse proxy. On other platforms, build from source with `go build .`.
 
 To **update** an existing installation to the latest release while keeping your current `config.yaml`, re-run the installer (or pass `--update` to skip the overwrite prompt non-interactively):
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/SadeghPM/pusher-server-go/main/install.sh | sudo bash -s -- --update
+curl -sSL https://raw.githubusercontent.com/SadeghPM/kast/main/install.sh | sudo bash -s -- --update
 ```
 
 ### Method 2: Manual Binary Installation
 
-1. Download the latest Linux x86_64 or arm64 binary from the [GitHub Releases](https://github.com/SadeghPM/pusher-server-go/releases) page, or build from source with `go build .`.
-2. Place the binary in your desired installation directory (e.g., `/usr/local/bin` or `/opt/pusher-clone`).
+1. Download the latest Linux x86_64 or arm64 binary from the [GitHub Releases](https://github.com/SadeghPM/kast/releases) page, or build from source with `go build .`.
+2. Place the binary in your desired installation directory (e.g., `/usr/local/bin` or `/opt/kast`).
 3. Create a `config.yaml` file in the same directory. Here is an example configuration:
 
 ```yaml
@@ -83,13 +83,13 @@ apps:
 4. Run the server binary:
 
 ```bash
-./pusher-clone
+./kast
 ```
 
 ### Method 3: Docker
 
 ```bash
-docker pull ghcr.io/sadeghpm/pusher-server-go:latest
+docker pull ghcr.io/sadeghpm/kast:latest
 ```
 
 Create a `config.yaml` (see the example above), then run:
@@ -98,7 +98,7 @@ Create a `config.yaml` (see the example above), then run:
 docker run -d \
   -p 6001:6001 -p 5174:5174 -p 9601:9601 \
   -v ./config.yaml:/app/config.yaml \
-  ghcr.io/sadeghpm/pusher-server-go:latest
+  ghcr.io/sadeghpm/kast:latest
 ```
 
 Or use the included `docker-compose.yml`:
@@ -155,8 +155,8 @@ The following metrics are exported:
 
 ## Contributing
 
-Thank you for considering contributing to Pusher Server Go! You can contribute by opening issues, submitting pull requests, or improving documentation.
+Thank you for considering contributing to Kast! You can contribute by opening issues, submitting pull requests, or improving documentation.
 
 ## License
 
-Pusher Server Go is open-source software licensed under the [MIT license](LICENSE).
+Kast is open-source software licensed under the [MIT license](LICENSE).

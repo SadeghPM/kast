@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"pusher-clone/config"
-	"pusher-clone/core"
+	"kast/internal/config"
+	"kast/internal/core"
 )
 
 var _ core.WebhookDispatcher = (*Dispatcher)(nil)

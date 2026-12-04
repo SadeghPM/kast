@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"pusher-clone/config"
-	"pusher-clone/core"
+	"kast/internal/config"
+	"kast/internal/core"
 )
 
 func newDashboardTestServer() *Server {

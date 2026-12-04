@@ -7,7 +7,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"pusher-clone/metrics"
+	"kast/internal/metrics"
 )
 
 type Client struct {

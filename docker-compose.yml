@@ -1,6 +1,6 @@
 services:
-  pusher:
-    image: ghcr.io/sadeghpm/pusher-server-go:latest
+  kast:
+    image: ghcr.io/sadeghpm/kast:latest
     ports:
       - "6001:6001"
       - "5174:5174"

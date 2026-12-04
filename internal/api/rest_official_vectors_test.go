@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"pusher-clone/config"
+	"kast/internal/config"
 )
 
 // TestOfficialPusherHTTPSignatureVector verifies the worked example published

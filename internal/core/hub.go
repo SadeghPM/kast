@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"pusher-clone/metrics"
+	"kast/internal/metrics"
 )
 
 // ChannelMember holds data about a user subscribed to a presence channel.

@@ -1,5 +1,5 @@
 {
-  "name": "pusher-server-go-compat",
+  "name": "kast-compat",
   "version": "0.1.0",
   "private": true,
   "description": "Black-box Pusher Protocol v7 compatibility tests using the official pusher-js and pusher SDKs.",

@@ -15,12 +15,12 @@ import (
 	"syscall"
 	"time"
 
-	"pusher-clone/api"
-	"pusher-clone/config"
-	"pusher-clone/core"
-	"pusher-clone/dashboard"
-	"pusher-clone/server"
-	"pusher-clone/webhook"
+	"kast/internal/api"
+	"kast/internal/config"
+	"kast/internal/core"
+	"kast/internal/dashboard"
+	"kast/internal/webhook"
+	"kast/internal/ws"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -28,7 +28,7 @@ import (
 
 // newRootMux builds the routing table for the main server. It is a separate
 // function so the routes (including /health) can be tested directly.
-func newRootMux(wsServer *server.Server, restAPI *api.API, manager *config.Manager) *http.ServeMux {
+func newRootMux(wsServer *ws.Server, restAPI *api.API, manager *config.Manager) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Liveness endpoint for load balancers, uptime monitors and the systemd
@@ -221,7 +221,7 @@ func main() {
 		dashServer.Start(ctx)
 	}()
 
-	wsServer := server.NewServer(globalHub, manager)
+	wsServer := ws.NewServer(globalHub, manager)
 	restAPI := api.NewAPI(globalHub, manager)
 
 	mux := newRootMux(wsServer, restAPI, manager)

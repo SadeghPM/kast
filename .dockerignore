@@ -4,6 +4,7 @@
 compat
 screenshot
 *.md
+kast
 pusher-clone
 pusher-server-go
 config.yaml

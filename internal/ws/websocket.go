@@ -1,4 +1,4 @@
-package server
+package ws
 
 import (
 	"bytes"
@@ -15,9 +15,9 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"pusher-clone/config"
-	"pusher-clone/core"
-	"pusher-clone/metrics"
+	"kast/internal/config"
+	"kast/internal/core"
+	"kast/internal/metrics"
 )
 
 const (

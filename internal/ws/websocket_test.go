@@ -1,4 +1,4 @@
-package server
+package ws
 
 import (
 	"crypto/hmac"
@@ -14,8 +14,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"pusher-clone/config"
-	"pusher-clone/core"
+	"kast/internal/config"
+	"kast/internal/core"
 )
 
 func setupTestServer() (*httptest.Server, *Server, string, string, string) {

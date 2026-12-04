@@ -1,9 +1,9 @@
 version: 2
-project_name: pusher-clone
+project_name: kast
 
 builds:
   - main: ./main.go
-    binary: pusher-clone
+    binary: kast
     goos:
       - linux
     goarch:
