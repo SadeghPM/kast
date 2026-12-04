@@ -5,9 +5,9 @@
        Constants & storage helpers
        ============================================================ */
 
-    const TOKEN_KEY = 'pusher_admin_token';
-    const THEME_KEY = 'pusher_dashboard_theme';
-    const ACTIVE_APP_KEY = 'pusher_active_app';
+    const TOKEN_KEY = 'kast_admin_token';
+    const THEME_KEY = 'kast_dashboard_theme';
+    const ACTIVE_APP_KEY = 'kast_active_app';
     const MAX_EVENTS = 200;
     const MAX_RECONNECT_DELAY = 15000;
 
@@ -321,7 +321,7 @@
 
         loginView.hidden = false;
         appShell.hidden = true;
-        document.title = 'Admin · Pusher Server Go';
+        document.title = 'Admin · Kast';
 
         if (adminTokenInput) adminTokenInput.value = '';
         if (message) {
@@ -593,8 +593,8 @@
     function updateDocumentTitle() {
         const viewLabel = state.view === 'overview' ? 'App Settings' : 'Debug Console';
         document.title = state.activeAppId
-            ? `${viewLabel} · ${state.activeAppId} · Pusher Server Go`
-            : `${viewLabel} · Pusher Server Go`;
+            ? `${viewLabel} · ${state.activeAppId} · Kast`
+            : `${viewLabel} · Kast`;
     }
 
     function navigate(view, { updateHash = true } = {}) {
