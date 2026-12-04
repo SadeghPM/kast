@@ -1,0 +1,239 @@
+package dashboard
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+
+	"kast/internal/config"
+	"kast/internal/core"
+)
+
+func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request, maxBytes int64) (T, bool) {
+	var dst T
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	defer r.Body.Close()
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return dst, false
+	}
+	if err := json.Unmarshal(body, &dst); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return dst, false
+	}
+	return dst, true
+}
+
+func appErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, config.ErrAppExists):
+		return http.StatusConflict
+	case errors.Is(err, config.ErrAppInvalid):
+		return http.StatusBadRequest
+	case errors.Is(err, config.ErrAppNotFound):
+		return http.StatusNotFound
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func (s *Server) handleAppsRouter(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.handleApps(w, r)
+	case http.MethodPost:
+		s.handleCreateApp(w, r)
+	case http.MethodPut:
+		s.handleUpdateApp(w, r)
+	case http.MethodDelete:
+		s.handleDeleteApp(w, r)
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func appResponse(app config.AppConfig) map[string]any {
+	return map[string]any{
+		"app_id":          app.AppID,
+		"app_key":         app.AppKey,
+		"app_secret":      app.AppSecret,
+		"allowed_origins": app.AllowedOrigins,
+		"webhooks":        app.Webhooks,
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		slog.Error("Failed to marshal JSON response", "error", err)
+		http.Error(w, "Internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
+	cfg := s.configManager.GetConfig()
+	apps := make([]map[string]any, 0, len(cfg.Apps))
+
+	for _, app := range cfg.Apps {
+		apps = append(apps, appResponse(app))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"host": cfg.Host,
+		"apps": apps,
+	})
+}
+
+type CreateAppRequest struct {
+	AppID string `json:"app_id"`
+}
+
+func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeJSONBody[CreateAppRequest](w, r, 64*1024)
+	if !ok {
+		return
+	}
+	if req.AppID == "" {
+		http.Error(w, "app_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.configManager.AddApp(config.AppConfig{AppID: req.AppID}); err != nil {
+		http.Error(w, err.Error(), appErrorStatus(err))
+		return
+	}
+
+	created := s.configManager.GetAppByID(req.AppID)
+	if created == nil {
+		http.Error(w, "Internal error: app was created but could not be read back", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, appResponse(*created))
+}
+
+type UpdateAppRequest struct {
+	AppID          string   `json:"app_id"`
+	AllowedOrigins []string `json:"allowed_origins"`
+	Webhooks       []string `json:"webhooks"`
+}
+
+func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeJSONBody[UpdateAppRequest](w, r, 64*1024)
+	if !ok {
+		return
+	}
+	if req.AppID == "" {
+		http.Error(w, "app_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.configManager.UpdateApp(req.AppID, req.AllowedOrigins, req.Webhooks); err != nil {
+		http.Error(w, err.Error(), appErrorStatus(err))
+		return
+	}
+
+	updated := s.configManager.GetAppByID(req.AppID)
+	if updated == nil {
+		http.Error(w, "Internal error: app was updated but could not be read back", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, appResponse(*updated))
+}
+
+func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeJSONBody[struct {
+		AppID string `json:"app_id"`
+	}](w, r, 64*1024)
+	if !ok {
+		return
+	}
+	if req.AppID == "" {
+		http.Error(w, "app_id is required", http.StatusBadRequest)
+		return
+	}
+
+	s.globalHub.RemoveAppHub(req.AppID)
+
+	if err := s.configManager.DeleteApp(req.AppID); err != nil {
+		http.Error(w, err.Error(), appErrorStatus(err))
+		return
+	}
+
+	s.globalHub.RemoveAppHub(req.AppID)
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "app_id": req.AppID})
+}
+
+type TriggerRequest struct {
+	AppID   string `json:"app_id"`
+	Channel string `json:"channel"`
+	Event   string `json:"event"`
+	Data    any    `json:"data"`
+}
+
+func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	req, ok := decodeJSONBody[TriggerRequest](w, r, 1*1024*1024)
+	if !ok {
+		return
+	}
+	if req.AppID == "" {
+		http.Error(w, "app_id is required", http.StatusBadRequest)
+		return
+	}
+	if req.Channel == "" || req.Event == "" {
+		http.Error(w, "channel and event are required", http.StatusBadRequest)
+		return
+	}
+	if !core.IsValidChannelName(req.Channel) || len(req.Event) > 200 {
+		http.Error(w, "Invalid channel or event name", http.StatusBadRequest)
+		return
+	}
+
+	if s.configManager.GetAppByID(req.AppID) == nil {
+		http.Error(w, "App not found", http.StatusNotFound)
+		return
+	}
+
+	var dataStr string
+	switch v := req.Data.(type) {
+	case nil:
+		dataStr = ""
+	case string:
+		dataStr = v
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			http.Error(w, "Invalid data", http.StatusBadRequest)
+			return
+		}
+		dataStr = string(b)
+	}
+
+	if appHub := s.globalHub.GetAppHub(req.AppID); appHub != nil {
+		escapedData, err := json.Marshal(dataStr)
+		if err != nil {
+			http.Error(w, "Invalid data", http.StatusBadRequest)
+			return
+		}
+		message := core.MarshalEvent(req.Event, req.Channel, escapedData, "")
+		appHub.BroadcastToChannel(req.Channel, message, "")
+	}
+	s.globalHub.Debugger.Notify(req.AppID, "api_message", "", req.Channel, req.Event, dataStr)
+
+	w.WriteHeader(http.StatusOK)
+}

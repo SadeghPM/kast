@@ -201,8 +201,7 @@ func TestAppHubCloseIsIdempotent(t *testing.T) {
 	hub.Close()
 	hub.Close()
 
-	// Enqueueing after close must not panic or block.
-	hub.enqueue(func() {})
+	hub.DispatchWebhook([]WebhookEvent{{Name: "channel_vacated", Channel: "ch"}})
 
 	if len(hub.clients) != 0 {
 		t.Errorf("Expected no clients after close, got %d", len(hub.clients))
@@ -235,29 +234,6 @@ func TestHubCloseFlushesCleanupWebhooksBeforeStoppingQueue(t *testing.T) {
 	}
 }
 
-func TestAsyncBroadcastsPreserveOrder(t *testing.T) {
-	hub := NewAppHub("test-app", nil)
-	defer hub.Close()
-
-	client := &Client{SocketID: "1.1", Send: make(chan []byte, 4)}
-	hub.RegisterClient(client)
-	hub.Subscribe(client, "ordered-channel", nil)
-
-	hub.BroadcastToChannelAsync("ordered-channel", []byte("first"), "")
-	hub.BroadcastToChannelAsync("ordered-channel", []byte("second"), "")
-
-	for _, want := range []string{"first", "second"} {
-		select {
-		case msg := <-client.Send:
-			if string(msg) != want {
-				t.Fatalf("Broadcast order = %q, want %q", msg, want)
-			}
-		case <-time.After(time.Second):
-			t.Fatalf("Timed out waiting for %q", want)
-		}
-	}
-}
-
 func TestSubscribeAckIsQueuedBeforeChannelBroadcasts(t *testing.T) {
 	hub := NewAppHub("test-app", nil)
 	defer hub.Close()
@@ -269,18 +245,23 @@ func TestSubscribeAckIsQueuedBeforeChannelBroadcasts(t *testing.T) {
 	started := make(chan struct{})
 	go func() {
 		<-started
-		hub.BroadcastToChannelAsync("ordering", []byte("broadcast"), "")
+		hub.BroadcastToChannel("ordering", []byte("broadcast"), "")
 		close(enqueued)
 	}()
 
 	_, accepted := hub.TrySubscribeWithAck(client, "ordering", nil, func(map[string]json.RawMessage) {
 		close(started)
-		<-enqueued
+		select {
+		case <-enqueued:
+			t.Error("BroadcastToChannel completed while TrySubscribeWithAck still held the hub lock")
+		case <-time.After(20 * time.Millisecond):
+		}
 		client.TrySend([]byte("ack"))
 	})
 	if !accepted {
 		t.Fatal("Expected subscription to be accepted")
 	}
+	<-enqueued
 
 	for _, want := range []string{"ack", "broadcast"} {
 		select {

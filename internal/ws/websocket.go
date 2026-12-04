@@ -306,6 +306,14 @@ func (s *Server) handlePing(client *core.Client) {
 	client.TrySend(core.MarshalEvent("pusher:pong", "", json.RawMessage(`"{}"`), ""))
 }
 
+func decodeEventData(raw json.RawMessage, dst any) error {
+	var dataStr string
+	if err := json.Unmarshal(raw, &dataStr); err == nil {
+		return json.Unmarshal([]byte(dataStr), dst)
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey string) {
 	appCfg := s.configManager.GetAppByKey(appKey)
 	if appCfg == nil {
@@ -317,16 +325,7 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 	appSecret := appCfg.AppSecret
 
 	var subData PusherSubscribeData
-
-	// Pusher clients may double-encode the subscribe data as a JSON string;
-	// accept both the encoded string and a plain object.
-	var dataStr string
-	if err := json.Unmarshal(event.Data, &dataStr); err == nil {
-		if err := json.Unmarshal([]byte(dataStr), &subData); err != nil {
-			s.sendError(client, 0, "Invalid subscribe data: could not parse data.")
-			return
-		}
-	} else if err := json.Unmarshal(event.Data, &subData); err != nil {
+	if err := decodeEventData(event.Data, &subData); err != nil {
 		s.sendError(client, 0, "Invalid subscribe data: could not parse data.")
 		return
 	}
@@ -473,8 +472,8 @@ func (s *Server) sendPresenceSubscriptionSuccess(client *core.Client, channel st
 		hash[id] = info
 	}
 
-	presenceHash := map[string]interface{}{
-		"presence": map[string]interface{}{
+	presenceHash := map[string]any{
+		"presence": map[string]any{
 			"ids":   ids,
 			"hash":  hash,
 			"count": len(ids),
@@ -492,17 +491,7 @@ func (s *Server) sendPresenceSubscriptionSuccess(client *core.Client, channel st
 
 func (s *Server) handleUnsubscribe(client *core.Client, event PusherEvent) {
 	var unsubData PusherUnsubscribeData
-
-	// Accept both the double-encoded string and a plain object, like
-	// handleSubscribe does. An unsubscribe with no channel stays a harmless
-	// no-op.
-	var dataStr string
-	if err := json.Unmarshal(event.Data, &dataStr); err == nil {
-		if err := json.Unmarshal([]byte(dataStr), &unsubData); err != nil {
-			s.sendError(client, 0, "Invalid unsubscribe data: could not parse data.")
-			return
-		}
-	} else if err := json.Unmarshal(event.Data, &unsubData); err != nil {
+	if err := decodeEventData(event.Data, &unsubData); err != nil {
 		s.sendError(client, 0, "Invalid unsubscribe data: could not parse data.")
 		return
 	}
@@ -553,9 +542,7 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 		member, isSubscribed := client.AppHub.IsSubscribed(client, channelName)
 
 		if isSubscribed {
-			if s.globalHub.Debugger.HasSubscribers(client.AppHub.AppID()) {
-				s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
-			}
+			s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
 
 			userID := ""
 			if isPresence && member != nil {

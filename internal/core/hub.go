@@ -27,62 +27,22 @@ type AppHub struct {
 	presenceUsers map[string]map[string]int
 	dispatcher    WebhookDispatcher
 
-	// registerMu serializes client registration with shutdown. Once closing is
-	// set, no new client may join the hub.
 	registerMu sync.Mutex
 	closing    bool
 	clientsWG  sync.WaitGroup
 	closeOnce  sync.Once
-
-	// workMu guards an unbounded work queue. A single worker consumes it so
-	// membership broadcasts (member_added/member_removed) are delivered in the
-	// order they were enqueued. The queue never drops work: webhooks and
-	// cleanup broadcasts must survive bursts.
-	workMu      sync.Mutex
-	workCond    *sync.Cond
-	workQueue   []func()
-	queueClosed bool
-	workers     sync.WaitGroup
 }
 
 func NewAppHub(appID string, dispatcher WebhookDispatcher) *AppHub {
 	if dispatcher == nil {
 		dispatcher = &NoopWebhookDispatcher{}
 	}
-	h := &AppHub{
+	return &AppHub{
 		appID:         appID,
 		clients:       make(map[string]*Client),
 		channels:      make(map[string]map[*Client]*ChannelMember),
 		presenceUsers: make(map[string]map[string]int),
 		dispatcher:    dispatcher,
-	}
-	h.workCond = sync.NewCond(&h.workMu)
-	h.workers.Add(1)
-	go h.worker()
-	return h
-}
-
-// worker drains the ordered work queue. It exits only after the queue has
-// been closed and every remaining task has run.
-func (h *AppHub) worker() {
-	defer h.workers.Done()
-	for {
-		h.workMu.Lock()
-		for len(h.workQueue) == 0 && !h.queueClosed {
-			h.workCond.Wait()
-		}
-		if len(h.workQueue) == 0 {
-			h.workMu.Unlock()
-			return
-		}
-		fn := h.workQueue[0]
-		h.workQueue[0] = nil
-		h.workQueue = h.workQueue[1:]
-		if len(h.workQueue) == 0 {
-			h.workQueue = nil
-		}
-		h.workMu.Unlock()
-		fn()
 	}
 }
 
@@ -130,44 +90,18 @@ func (h *AppHub) Close() {
 				"clients", len(clients),
 			)
 		}
-
-		// All cleanup work is now enqueued. Close the queue and let the worker
-		// drain whatever remains before returning.
-		h.workMu.Lock()
-		h.queueClosed = true
-		h.workCond.Broadcast()
-		h.workMu.Unlock()
-		h.workers.Wait()
 	})
 }
 
-// AppID returns the application identifier for this hub.
 func (h *AppHub) AppID() string {
 	return h.appID
 }
 
-// enqueue appends work to the ordered queue. It never drops a task while the
-// hub is open. After shutdown it is a no-op, matching the old closed-channel
-// behavior for stray goroutines.
-func (h *AppHub) enqueue(fn func()) {
-	h.workMu.Lock()
-	defer h.workMu.Unlock()
-
-	if h.queueClosed {
-		return
-	}
-	h.workQueue = append(h.workQueue, fn)
-	h.workCond.Signal()
-}
-
-// DispatchWebhook dispatches webhook events asynchronously via the work queue.
 func (h *AppHub) DispatchWebhook(events []WebhookEvent) {
 	if len(events) == 0 {
 		return
 	}
-	h.enqueue(func() {
-		h.dispatcher.Dispatch(h.appID, events)
-	})
+	h.dispatcher.Dispatch(h.appID, events)
 }
 
 // RegisterClient adds client to the hub. It returns silently, closing the
@@ -405,7 +339,7 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 		memberAddedPayload := MarshalEvent(
 			"pusher_internal:member_added",
 			channel,
-			EncodeDataString(map[string]interface{}{
+			EncodeDataString(map[string]any{
 				"user_id":   member.UserID,
 				"user_info": userInfo,
 			}),
@@ -467,15 +401,6 @@ func (h *AppHub) presenceMembersLocked(channel string) map[string]json.RawMessag
 		}
 	}
 	return members
-}
-
-// BroadcastToChannelAsync queues a channel broadcast on the ordered work
-// queue. Membership events use this so member_added and member_removed are
-// delivered in the same order they occurred.
-func (h *AppHub) BroadcastToChannelAsync(channel string, message []byte, excludeSocketID string) {
-	h.enqueue(func() {
-		h.BroadcastToChannel(channel, message, excludeSocketID)
-	})
 }
 
 func (h *AppHub) broadcastToChannelLocked(channel string, message []byte, excludeSocketID string) {
@@ -553,12 +478,15 @@ func (gh *GlobalHub) GetOrCreateAppHub(appID string) *AppHub {
 	return newHub
 }
 
-// HasAppHub reports whether an AppHub exists for appID.
-func (gh *GlobalHub) HasAppHub(appID string) bool {
+func (gh *GlobalHub) GetAppHub(appID string) *AppHub {
 	gh.mu.RLock()
 	defer gh.mu.RUnlock()
-	_, ok := gh.appHubs[appID]
-	return ok
+	return gh.appHubs[appID]
+}
+
+// HasAppHub reports whether an AppHub exists for appID.
+func (gh *GlobalHub) HasAppHub(appID string) bool {
+	return gh.GetAppHub(appID) != nil
 }
 
 // RemoveAppHub disconnects all clients and removes the hub for an app. It is

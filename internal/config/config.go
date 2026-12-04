@@ -401,9 +401,28 @@ func (m *Manager) GetAppByKey(appKey string) *AppConfig {
 	return m.appsByKey[appKey]
 }
 
-// AddApp adds a new app to the configuration, rebuilds the lookup maps,
-// and persists the updated configuration to disk.
-// If AppKey or AppSecret are empty, they will be auto-generated.
+func (m *Manager) mutateConfig(requireExisting bool, fn func(next *Config) error) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	m.mu.RLock()
+	if requireExisting && m.config == nil {
+		m.mu.RUnlock()
+		return ErrAppNotFound
+	}
+	base := m.config
+	if base == nil {
+		base = &Config{}
+	}
+	next := cloneConfig(base)
+	m.mu.RUnlock()
+
+	if err := fn(next); err != nil {
+		return err
+	}
+	return m.commitConfig(next)
+}
+
 func (m *Manager) AddApp(app AppConfig) error {
 	if app.AppID == "" {
 		return fmt.Errorf("%w: app_id is required", ErrAppInvalid)
@@ -435,32 +454,22 @@ func (m *Manager) AddApp(app AppConfig) error {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
 
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
+	err := m.mutateConfig(false, func(next *Config) error {
+		for _, existing := range next.Apps {
+			if existing.AppID == app.AppID {
+				return fmt.Errorf("%w: app with id %q already exists", ErrAppExists, app.AppID)
+			}
+			if existing.AppKey == app.AppKey {
+				return fmt.Errorf("%w: app with key %q already exists", ErrAppExists, app.AppKey)
+			}
+		}
 
-	m.mu.RLock()
-	if _, exists := m.appsByID[app.AppID]; exists {
-		m.mu.RUnlock()
-		return fmt.Errorf("%w: app with id %q already exists", ErrAppExists, app.AppID)
-	}
-
-	if _, exists := m.appsByKey[app.AppKey]; exists {
-		m.mu.RUnlock()
-		return fmt.Errorf("%w: app with key %q already exists", ErrAppExists, app.AppKey)
-	}
-
-	base := m.config
-	if base == nil {
-		base = &Config{}
-	}
-	next := cloneConfig(base)
-	m.mu.RUnlock()
-
-	app.AllowedOrigins = normalizeNonEmptyStrings(app.AllowedOrigins)
-	app.Webhooks = cloneStrings(app.Webhooks)
-	next.Apps = append(next.Apps, app)
-
-	if err := m.commitConfig(next); err != nil {
+		app.AllowedOrigins = normalizeNonEmptyStrings(app.AllowedOrigins)
+		app.Webhooks = cloneStrings(app.Webhooks)
+		next.Apps = append(next.Apps, app)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 
@@ -468,7 +477,6 @@ func (m *Manager) AddApp(app AppConfig) error {
 	return nil
 }
 
-// UpdateApp updates the mutable fields (AllowedOrigins, Webhooks) of an existing app.
 func (m *Manager) UpdateApp(appID string, allowedOrigins []string, webhooks []string) error {
 	if appID == "" {
 		return fmt.Errorf("%w: app_id is required", ErrAppInvalid)
@@ -480,32 +488,20 @@ func (m *Manager) UpdateApp(appID string, allowedOrigins []string, webhooks []st
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
 
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-
-	m.mu.RLock()
-	if m.config == nil {
-		m.mu.RUnlock()
-		return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
-	}
-	next := cloneConfig(m.config)
-	m.mu.RUnlock()
-
-	found := false
-	for i := range next.Apps {
-		if next.Apps[i].AppID == appID {
-			next.Apps[i].AllowedOrigins = cloneStrings(allowedOrigins)
-			next.Apps[i].Webhooks = cloneStrings(webhooks)
-			found = true
-			break
+	err := m.mutateConfig(true, func(next *Config) error {
+		for i := range next.Apps {
+			if next.Apps[i].AppID == appID {
+				next.Apps[i].AllowedOrigins = cloneStrings(allowedOrigins)
+				next.Apps[i].Webhooks = cloneStrings(webhooks)
+				return nil
+			}
 		}
-	}
-
-	if !found {
 		return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
-	}
-
-	if err := m.commitConfig(next); err != nil {
+	})
+	if err != nil {
+		if errors.Is(err, ErrAppNotFound) {
+			return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
+		}
 		return err
 	}
 
@@ -513,39 +509,31 @@ func (m *Manager) UpdateApp(appID string, allowedOrigins []string, webhooks []st
 	return nil
 }
 
-// DeleteApp removes an app from the configuration by its ID,
-// rebuilds the lookup maps, and persists the change to disk.
 func (m *Manager) DeleteApp(appID string) error {
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-
 	if appID == "" {
 		return fmt.Errorf("%w: app_id is required", ErrAppInvalid)
 	}
 
-	m.mu.RLock()
-	if m.config == nil {
-		m.mu.RUnlock()
-		return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
-	}
-
-	if _, exists := m.appsByID[appID]; !exists {
-		m.mu.RUnlock()
-		return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
-	}
-
-	next := cloneConfig(m.config)
-	m.mu.RUnlock()
-
-	kept := next.Apps[:0]
-	for _, app := range next.Apps {
-		if app.AppID != appID {
+	err := m.mutateConfig(true, func(next *Config) error {
+		kept := next.Apps[:0]
+		found := false
+		for _, app := range next.Apps {
+			if app.AppID == appID {
+				found = true
+				continue
+			}
 			kept = append(kept, app)
 		}
-	}
-	next.Apps = kept
-
-	if err := m.commitConfig(next); err != nil {
+		if !found {
+			return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
+		}
+		next.Apps = kept
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrAppNotFound) {
+			return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
+		}
 		return err
 	}
 
@@ -566,8 +554,6 @@ func (m *Manager) commitConfig(next *Config) error {
 	return nil
 }
 
-// saveConfigLocked writes cfg to disk atomically with private permissions.
-// Must be called with m.mu held.
 func (m *Manager) saveConfigLocked(cfg *Config) error {
 	data, err := yaml.Marshal(cfg)
 	if err != nil {

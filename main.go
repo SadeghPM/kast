@@ -90,13 +90,92 @@ func reconcileAppHubs(globalHub *core.GlobalHub, previous, current []config.AppC
 	}
 }
 
+func watchConfig(ctx context.Context, configPath string, manager *config.Manager, globalHub *core.GlobalHub, logLevel *slog.LevelVar) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		slog.Error("Failed to create file watcher for hot-reload", "error", err)
+		return
+	}
+	defer watcher.Close()
+
+	configDir := filepath.Dir(configPath)
+	configBase := filepath.Base(configPath)
+
+	if err := watcher.Add(configDir); err != nil {
+		slog.Error("Failed to watch configuration directory", "dir", configDir, "error", err)
+		return
+	}
+
+	applyLogLevel := func(cfg *config.Config) {
+		if cfg.Debug {
+			logLevel.Set(slog.LevelDebug)
+		} else {
+			logLevel.Set(slog.LevelInfo)
+		}
+	}
+
+	var reloadTimer *time.Timer
+	var reloadC <-chan time.Time
+	defer func() {
+		if reloadTimer != nil {
+			reloadTimer.Stop()
+		}
+	}()
+	scheduleReload := func() {
+		if reloadTimer == nil {
+			reloadTimer = time.NewTimer(200 * time.Millisecond)
+			reloadC = reloadTimer.C
+			return
+		}
+		if !reloadTimer.Stop() {
+			select {
+			case <-reloadTimer.C:
+			default:
+			}
+		}
+		reloadTimer.Reset(200 * time.Millisecond)
+		reloadC = reloadTimer.C
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			if filepath.Base(event.Name) != configBase {
+				continue
+			}
+			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Rename) {
+				scheduleReload()
+			}
+		case <-reloadC:
+			reloadC = nil
+			slog.Info("Detected config change, auto-reloading configuration", "filename", configPath)
+			if err := manager.ReloadWithHook(func(previous, next []config.AppConfig) {
+				reconcileAppHubs(globalHub, previous, next)
+			}); err != nil {
+				slog.Error("Failed to auto-reload configuration", "error", err)
+				continue
+			}
+			applyLogLevel(manager.GetConfig())
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			slog.Error("File watcher error", "error", err)
+		}
+	}
+}
+
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to the YAML configuration file")
 	allowLocalWebhooks := flag.Bool("allow-local-webhooks", false, "allow webhook delivery to loopback addresses")
 	flag.Parse()
 	config.AllowLoopbackWebhooks = *allowLocalWebhooks
 
-	// Root context cancelled on SIGINT/SIGTERM for graceful shutdown.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -108,7 +187,6 @@ func main() {
 
 	cfg := manager.GetConfig()
 
-	// Set up slog with dynamic level
 	logLevel := new(slog.LevelVar)
 	if cfg.Debug {
 		logLevel.Set(slog.LevelDebug)
@@ -119,99 +197,12 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	slog.SetDefault(logger)
 
-	// Set up the debug observer, webhook dispatcher and global hub before the
-	// config watcher so a hot reload can tear down hubs for removed or rotated
-	// apps.
 	debugObserver := dashboard.NewObserver()
 	notifier := dashboard.NewNotifierAdapter(debugObserver)
 	webhookDispatcher := webhook.NewDispatcher(manager, notifier)
 	globalHub := core.NewGlobalHub(webhookDispatcher, notifier)
 
-	// Setup Hot-Reload via File Watcher using fsnotify. Watch the containing
-	// directory rather than the file itself so editors that save by renaming
-	// (and atomic config writes) keep working.
-	go func() {
-		watcher, err := fsnotify.NewWatcher()
-		if err != nil {
-			slog.Error("Failed to create file watcher for hot-reload", "error", err)
-			return
-		}
-		defer watcher.Close()
-
-		configDir := filepath.Dir(*configPath)
-		configBase := filepath.Base(*configPath)
-
-		if err := watcher.Add(configDir); err != nil {
-			slog.Error("Failed to watch configuration directory", "dir", configDir, "error", err)
-			return
-		}
-
-		applyLogLevel := func(cfg *config.Config) {
-			if cfg.Debug {
-				logLevel.Set(slog.LevelDebug)
-			} else {
-				logLevel.Set(slog.LevelInfo)
-			}
-		}
-
-		var reloadTimer *time.Timer
-		var reloadC <-chan time.Time
-		defer func() {
-			if reloadTimer != nil {
-				reloadTimer.Stop()
-			}
-		}()
-		scheduleReload := func() {
-			if reloadTimer == nil {
-				reloadTimer = time.NewTimer(200 * time.Millisecond)
-				reloadC = reloadTimer.C
-				return
-			}
-			if !reloadTimer.Stop() {
-				select {
-				case <-reloadTimer.C:
-				default:
-				}
-			}
-			reloadTimer.Reset(200 * time.Millisecond)
-			reloadC = reloadTimer.C
-		}
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case event, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				if filepath.Base(event.Name) != configBase {
-					continue
-				}
-				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Rename) {
-					scheduleReload()
-				}
-			case <-reloadC:
-				reloadC = nil
-				slog.Info("Detected config change, auto-reloading configuration", "filename", *configPath)
-				// Tear down removed/rotated tenants before the new config is
-				// published, while the dispatcher can still find their webhook
-				// URLs and signing secrets.
-				if err := manager.ReloadWithHook(func(previous, next []config.AppConfig) {
-					reconcileAppHubs(globalHub, previous, next)
-				}); err != nil {
-					slog.Error("Failed to auto-reload configuration", "error", err)
-					continue
-				}
-				applyLogLevel(manager.GetConfig())
-			case err, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-				slog.Error("File watcher error", "error", err)
-			}
-		}
-	}()
+	go watchConfig(ctx, *configPath, manager, globalHub, logLevel)
 
 	dashServer := dashboard.NewServer(debugObserver, manager, globalHub)
 	var dashWG sync.WaitGroup

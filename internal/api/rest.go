@@ -140,8 +140,7 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		return
 	}
 
-	if a.globalHub.HasAppHub(appID) {
-		appHub := a.globalHub.GetOrCreateAppHub(appID)
+	if appHub := a.globalHub.GetAppHub(appID); appHub != nil {
 		for _, channel := range channels {
 			message := core.MarshalEvent(payload.Name, channel, escapedData, "")
 			appHub.BroadcastToChannel(channel, message, payload.SocketID)
@@ -150,10 +149,8 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 
 	metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
 
-	if a.globalHub.Debugger.HasSubscribers(appID) {
-		for _, channel := range channels {
-			a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, payload.Data)
-		}
+	for _, channel := range channels {
+		a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, payload.Data)
 	}
 
 	// Respond with success
