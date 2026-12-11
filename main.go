@@ -55,15 +55,32 @@ func newRootMux(wsServer *ws.Server, restAPI *api.API, manager *config.Manager) 
 			return
 		}
 
-		// REST API endpoint for backend (Laravel)
-		// URL example: /apps/app-id/events
-		if strings.HasPrefix(path, "/apps/") && strings.HasSuffix(path, "/events") {
-			// Extract appID
-			parts := strings.Split(path, "/")
-			if len(parts) == 4 {
-				appID := parts[2]
-				restAPI.HandleEvents(w, r, appID)
-				return
+		// REST API endpoints for backends (Laravel, official Pusher server
+		// libraries, etc.). URLs are of the form /apps/{app_id}/...
+		if strings.HasPrefix(path, "/apps/") {
+			parts := strings.Split(strings.TrimPrefix(path, "/apps/"), "/")
+			if len(parts) >= 2 {
+				appID := parts[0]
+				switch {
+				case len(parts) == 2 && parts[1] == "events":
+					restAPI.HandleEvents(w, r, appID)
+					return
+				case len(parts) == 2 && parts[1] == "batch_events":
+					restAPI.HandleBatchEvents(w, r, appID)
+					return
+				case len(parts) == 2 && parts[1] == "channels":
+					restAPI.HandleChannels(w, r, appID)
+					return
+				case len(parts) == 3 && parts[1] == "channels":
+					restAPI.HandleChannel(w, r, appID, parts[2])
+					return
+				case len(parts) == 4 && parts[1] == "channels" && parts[3] == "users":
+					restAPI.HandleChannelUsers(w, r, appID, parts[2])
+					return
+				case len(parts) == 4 && parts[1] == "users" && parts[3] == "terminate_connections":
+					restAPI.HandleTerminateUserConnections(w, r, appID, parts[2])
+					return
+				}
 			}
 		}
 
@@ -201,6 +218,13 @@ func main() {
 	notifier := dashboard.NewNotifierAdapter(debugObserver)
 	webhookDispatcher := webhook.NewDispatcher(manager, notifier)
 	globalHub := core.NewGlobalHub(webhookDispatcher, notifier)
+	globalHub.SetAppSettingsProvider(func(appID string) (bool, int) {
+		app := manager.GetAppByID(appID)
+		if app == nil {
+			return false, 0
+		}
+		return app.SubscriptionCount, app.MaxConnections
+	})
 
 	go watchConfig(ctx, *configPath, manager, globalHub, logLevel)
 

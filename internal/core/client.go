@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"log/slog"
 	"sync"
 	"time"
@@ -27,6 +28,13 @@ type Client struct {
 	// connection's read pump, so no lock is needed.
 	ClientEventWindowStart time.Time
 	ClientEventCount       int
+
+	// UserID, UserData and watchlist describe the authenticated user for this
+	// connection after a successful pusher:signin. They are guarded by the
+	// owning AppHub's mutex.
+	UserID    string
+	UserData  json.RawMessage
+	watchlist map[string]struct{}
 
 	// channels is the set of channels this client is subscribed to. It is
 	// guarded by the owning AppHub's mutex. Keeping the set on the client
@@ -92,6 +100,20 @@ func (c *Client) disconnectSlowClient() {
 	if c.Conn != nil {
 		c.Conn.Close()
 	}
+}
+
+// CloseWithCode sends a WebSocket close frame with a protocol close code and
+// then closes the underlying connection.
+func (c *Client) CloseWithCode(code int, message string) {
+	if c.Conn == nil {
+		return
+	}
+	_ = c.Conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, message),
+		time.Now().Add(time.Second),
+	)
+	_ = c.Conn.Close()
 }
 
 // CloseSend closes the outbound message channel exactly once. The write pump

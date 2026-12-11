@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +32,9 @@ const (
 	// maxEventDataLength is the maximum length of the event data string in
 	// bytes, matching the official Pusher HTTP API's 10 KB limit.
 	maxEventDataLength = 10000
+
+	// maxBatchEvents is the official limit for a batch_events request.
+	maxBatchEvents = 10
 )
 
 type API struct {
@@ -44,54 +49,33 @@ func NewAPI(globalHub *core.GlobalHub, manager *config.Manager) *API {
 	}
 }
 
-// Request payload from Laravel (Pusher REST API)
+// TriggerPayload is the request payload from Laravel and other Pusher server
+// libraries.
 type TriggerPayload struct {
 	Name     string   `json:"name"`
 	Data     string   `json:"data"`
 	Channels []string `json:"channels,omitempty"`
 	Channel  string   `json:"channel,omitempty"`
 	SocketID string   `json:"socket_id,omitempty"`
+	Info     string   `json:"info,omitempty"`
+}
+
+type BatchPayload struct {
+	Batch []TriggerPayload `json:"batch"`
 }
 
 func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	appCfg, body, ok := a.prepareRequest(w, r, appID, http.MethodPost, true)
+	if !ok {
 		return
 	}
 
-	// Find App Config
-	appCfg := a.configManager.GetAppByID(appID)
-
-	if appCfg == nil {
-		http.Error(w, "App not found", http.StatusNotFound)
-		return
-	}
-
-	// Limit request body to 1MB to prevent memory exhaustion DoS
-	r.Body = http.MaxBytesReader(w, r.Body, 1048576)
-	defer r.Body.Close()
-
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			http.Error(w, "Payload too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, "Bad request", http.StatusBadRequest)
-		return
-	}
-
-	// 1. Authenticate request using HMAC SHA256
-	if err := authenticateRequest(r, body, appCfg); err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		a.globalHub.Debugger.Notify(appID, "auth_error", "", "", "REST API Auth Failed", err.Error())
-		return
-	}
-
-	// 2. Parse payload
 	var payload TriggerPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if len(bytes.TrimSpace(body)) == 0 {
+		// The HTTP API allows POST parameters in the query string. Support
+		// that form in addition to the recommended JSON body.
+		payload = payloadFromQuery(r)
+	} else if err := json.Unmarshal(body, &payload); err != nil {
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		a.globalHub.Debugger.Notify(appID, "api_error", "", "", "REST API Invalid JSON", err.Error())
 		return
@@ -102,35 +86,24 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		return
 	}
 
-	// Deduplicate channels: the same channel listed twice would broadcast the
-	// event twice to every subscriber.
-	seen := make(map[string]struct{}, len(payload.Channels))
-	channels := make([]string, 0, len(payload.Channels)+1)
-	addChannel := func(channel string) {
-		if _, ok := seen[channel]; !ok {
-			seen[channel] = struct{}{}
-			channels = append(channels, channel)
-		}
-	}
-	for _, channel := range payload.Channels {
-		addChannel(channel)
-	}
-	if payload.Channel != "" {
-		addChannel(payload.Channel)
-	}
-	if len(channels) == 0 || len(channels) > 100 {
-		http.Error(w, "Invalid channels", http.StatusBadRequest)
+	channels, err := normalizeChannels(payload.Channels, payload.Channel)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	}
-	for _, channel := range channels {
-		if !core.IsValidChannelName(channel) {
-			http.Error(w, "Invalid channels", http.StatusBadRequest)
-			return
-		}
 	}
 
 	if len(payload.Data) > maxEventDataLength {
 		http.Error(w, "Event message over 10k", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	infoFields, err := parseEventInfo(payload.Info)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := requireSubscriptionCountEnabled(appCfg, infoFields); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -140,11 +113,9 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		return
 	}
 
-	if appHub := a.globalHub.GetAppHub(appID); appHub != nil {
-		for _, channel := range channels {
-			message := core.MarshalEvent(payload.Name, channel, escapedData, "")
-			appHub.BroadcastToChannel(channel, message, payload.SocketID)
-		}
+	appHub := a.globalHub.GetOrCreateAppHub(appID)
+	for _, channel := range channels {
+		appHub.PublishToChannel(channel, payload.Name, escapedData, payload.Data, payload.SocketID)
 	}
 
 	metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
@@ -153,15 +124,432 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, payload.Data)
 	}
 
-	// Respond with success
 	slog.Debug("Broadcasted event via REST API",
 		"app_id", appID,
 		"event", payload.Name,
 		"channels", channels,
 	)
 
+	if len(infoFields) > 0 {
+		response := make(map[string]map[string]any, len(channels))
+		for _, channel := range channels {
+			response[channel] = channelAttributes(appHub, channel, infoFields)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"channels": response})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID string) {
+	appCfg, body, ok := a.prepareRequest(w, r, appID, http.MethodPost, true)
+	if !ok {
+		return
+	}
+
+	var payload BatchPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if len(payload.Batch) == 0 || len(payload.Batch) > maxBatchEvents {
+		http.Error(w, "Invalid batch", http.StatusBadRequest)
+		return
+	}
+
+	type batchResult struct {
+		fields   []string
+		wireData json.RawMessage
+	}
+	results := make([]batchResult, len(payload.Batch))
+	hasInfo := false
+
+	for i := range payload.Batch {
+		event := &payload.Batch[i]
+		if event.Name == "" || len(event.Name) > 200 {
+			http.Error(w, "Invalid event name", http.StatusBadRequest)
+			return
+		}
+		if event.Channel == "" || len(event.Channels) > 0 {
+			http.Error(w, "Invalid channels", http.StatusBadRequest)
+			return
+		}
+		if !core.IsValidPublishChannelName(event.Channel) {
+			http.Error(w, "Invalid channels", http.StatusBadRequest)
+			return
+		}
+		if len(event.Data) > maxEventDataLength {
+			http.Error(w, "Event message over 10k", http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		fields, err := parseEventInfo(event.Info)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := requireSubscriptionCountEnabled(appCfg, fields); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		results[i].fields = fields
+		hasInfo = hasInfo || len(fields) > 0
+
+		wireData, err := json.Marshal(event.Data)
+		if err != nil {
+			http.Error(w, "Invalid data", http.StatusBadRequest)
+			return
+		}
+		results[i].wireData = wireData
+	}
+
+	appHub := a.globalHub.GetOrCreateAppHub(appID)
+	for i := range payload.Batch {
+		event := &payload.Batch[i]
+		appHub.PublishToChannel(event.Channel, event.Name, results[i].wireData, event.Data, event.SocketID)
+		metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
+		a.globalHub.Debugger.Notify(appID, "api_message", event.SocketID, event.Channel, event.Name, event.Data)
+	}
+
+	if !hasInfo {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+
+	batch := make([]map[string]any, len(payload.Batch))
+	for i, event := range payload.Batch {
+		batch[i] = channelAttributes(appHub, event.Channel, results[i].fields)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"batch": batch})
+}
+
+func (a *API) HandleChannels(w http.ResponseWriter, r *http.Request, appID string) {
+	_, _, ok := a.prepareRequest(w, r, appID, http.MethodGet, false)
+	if !ok {
+		return
+	}
+
+	query := r.URL.Query()
+	prefix := query.Get("filter_by_prefix")
+	fields, err := parseInfoParam(query.Get("info"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(fields) > 0 {
+		if len(fields) != 1 || fields[0] != "user_count" {
+			http.Error(w, "Invalid info attribute for this endpoint", http.StatusBadRequest)
+			return
+		}
+		// user_count only applies to presence channels, so the request must
+		// be restricted to a presence prefix.
+		if !strings.HasPrefix(prefix, "presence-") {
+			http.Error(w, "user_count requires a presence channel filter", http.StatusBadRequest)
+			return
+		}
+	}
+
+	channels := make(map[string]map[string]any)
+	if hub := a.globalHub.GetAppHub(appID); hub != nil {
+		for _, name := range hub.ChannelNames(prefix) {
+			attrs := make(map[string]any)
+			if len(fields) > 0 {
+				attrs["user_count"] = hub.ChannelInfo(name).UserCount
+			}
+			channels[name] = attrs
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})
+}
+
+func (a *API) HandleChannel(w http.ResponseWriter, r *http.Request, appID, channel string) {
+	appCfg, _, ok := a.prepareRequest(w, r, appID, http.MethodGet, false)
+	if !ok {
+		return
+	}
+	if !core.IsValidPublishChannelName(channel) {
+		http.Error(w, "Invalid channel name", http.StatusBadRequest)
+		return
+	}
+
+	fields, err := parseInfoParam(r.URL.Query().Get("info"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := requireSubscriptionCountEnabled(appCfg, fields); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	isPresence := strings.HasPrefix(channel, "presence-")
+	for _, field := range fields {
+		switch field {
+		case "user_count":
+			if !isPresence {
+				http.Error(w, "user_count is only available for presence channels", http.StatusBadRequest)
+				return
+			}
+		case "subscription_count":
+			if isPresence {
+				http.Error(w, "subscription_count is not available for presence channels", http.StatusBadRequest)
+				return
+			}
+		case "cache":
+			if !core.IsCacheChannel(channel) {
+				http.Error(w, "cache is only available for cache channels", http.StatusBadRequest)
+				return
+			}
+		}
+	}
+
+	hub := a.globalHub.GetAppHub(appID)
+	info := core.ChannelInfo{}
+	if hub != nil {
+		info = hub.ChannelInfo(channel)
+	}
+
+	response := channelAttributes(hub, channel, fields)
+	response["occupied"] = info.Occupied
+
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (a *API) HandleChannelUsers(w http.ResponseWriter, r *http.Request, appID, channel string) {
+	_, _, ok := a.prepareRequest(w, r, appID, http.MethodGet, false)
+	if !ok {
+		return
+	}
+	if !core.IsValidChannelName(channel) || !strings.HasPrefix(channel, "presence-") {
+		http.Error(w, "Users are only available for presence channels", http.StatusBadRequest)
+		return
+	}
+
+	ids := []string{}
+	if hub := a.globalHub.GetAppHub(appID); hub != nil {
+		ids = hub.PresenceUserIDs(channel)
+	}
+
+	users := make([]map[string]string, 0, len(ids))
+	for _, id := range ids {
+		users = append(users, map[string]string{"id": id})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (a *API) HandleTerminateUserConnections(w http.ResponseWriter, r *http.Request, appID, userID string) {
+	_, _, ok := a.prepareRequest(w, r, appID, http.MethodPost, true)
+	if !ok {
+		return
+	}
+	if !core.IsValidUserID(userID) {
+		http.Error(w, "Invalid user id", http.StatusBadRequest)
+		return
+	}
+
+	if hub := a.globalHub.GetAppHub(appID); hub != nil {
+		hub.TerminateUserConnections(userID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (a *API) prepareRequest(w http.ResponseWriter, r *http.Request, appID, method string, withBody bool) (*config.AppConfig, []byte, bool) {
+	if r.Method != method {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return nil, nil, false
+	}
+
+	appCfg := a.configManager.GetAppByID(appID)
+	if appCfg == nil {
+		http.Error(w, "App not found", http.StatusNotFound)
+		return nil, nil, false
+	}
+
+	var body []byte
+	if withBody {
+		var ok bool
+		body, ok = readRequestBody(w, r)
+		if !ok {
+			return nil, nil, false
+		}
+	}
+
+	if err := authenticateRequest(r, body, appCfg); err != nil {
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		a.globalHub.Debugger.Notify(appCfg.AppID, "auth_error", "", "", "REST API Auth Failed", err.Error())
+		return nil, nil, false
+	}
+	return appCfg, body, true
+}
+
+func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	// Limit request body to 1MB to prevent memory exhaustion DoS.
+	r.Body = http.MaxBytesReader(w, r.Body, 1048576)
+	defer r.Body.Close()
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "Payload too large", http.StatusRequestEntityTooLarge)
+			return nil, false
+		}
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return nil, false
+	}
+	return body, true
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{}`))
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+// payloadFromQuery builds an event payload for POST requests that supply
+// parameters in the query string instead of the body.
+func payloadFromQuery(r *http.Request) TriggerPayload {
+	query := r.URL.Query()
+	payload := TriggerPayload{
+		Name:     query.Get("name"),
+		Data:     query.Get("data"),
+		Channel:  query.Get("channel"),
+		SocketID: query.Get("socket_id"),
+		Info:     query.Get("info"),
+	}
+	payload.Channels = append(payload.Channels, query["channels[]"]...)
+	payload.Channels = append(payload.Channels, query["channels"]...)
+	return payload
+}
+
+func normalizeChannels(channels []string, channel string) ([]string, error) {
+	seen := make(map[string]struct{}, len(channels)+1)
+	result := make([]string, 0, len(channels)+1)
+	add := func(name string) {
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			result = append(result, name)
+		}
+	}
+	for _, name := range channels {
+		add(name)
+	}
+	if channel != "" {
+		add(channel)
+	}
+
+	if len(result) == 0 || len(result) > 100 {
+		return nil, fmt.Errorf("Invalid channels")
+	}
+	for _, name := range result {
+		if !core.IsValidPublishChannelName(name) {
+			return nil, fmt.Errorf("Invalid channels")
+		}
+	}
+	return result, nil
+}
+
+// requireSubscriptionCountEnabled enforces the dashboard opt-in for the
+// subscription_count info attribute, matching the HTTP API reference.
+func requireSubscriptionCountEnabled(appCfg *config.AppConfig, fields []string) error {
+	if appCfg.SubscriptionCount {
+		return nil
+	}
+	for _, field := range fields {
+		if field == "subscription_count" {
+			return fmt.Errorf("subscription_count is not enabled for this app")
+		}
+	}
+	return nil
+}
+
+func parseEventInfo(raw string) ([]string, error) {
+	fields, err := parseInfoParam(raw)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(fields, "cache") {
+		return nil, fmt.Errorf("Invalid info attribute")
+	}
+	return fields, nil
+}
+
+func parseInfoParam(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+
+	seen := make(map[string]struct{})
+	fields := make([]string, 0, 2)
+	for _, part := range strings.Split(raw, ",") {
+		field := strings.TrimSpace(part)
+		if field == "" {
+			continue
+		}
+		switch field {
+		case "user_count", "subscription_count", "cache":
+		default:
+			return nil, fmt.Errorf("Invalid info attribute %q", field)
+		}
+		if _, duplicate := seen[field]; duplicate {
+			continue
+		}
+		seen[field] = struct{}{}
+		fields = append(fields, field)
+	}
+	return fields, nil
+}
+
+// channelAttributes returns the requested info attributes that apply to a
+// channel. Attributes that do not apply are omitted, matching the HTTP API's
+// per-channel-type rules.
+func channelAttributes(hub *core.AppHub, channel string, fields []string) map[string]any {
+	attrs := make(map[string]any)
+	if len(fields) == 0 {
+		return attrs
+	}
+
+	info := core.ChannelInfo{}
+	if hub != nil {
+		info = hub.ChannelInfo(channel)
+	}
+	isPresence := strings.HasPrefix(channel, "presence-")
+
+	for _, field := range fields {
+		switch field {
+		case "user_count":
+			if isPresence {
+				attrs["user_count"] = info.UserCount
+			}
+		case "subscription_count":
+			if !isPresence {
+				attrs["subscription_count"] = info.SubscriptionCount
+			}
+		case "cache":
+			if core.IsCacheChannel(channel) {
+				attrs["cache"] = cacheResponse(info.Cache)
+			}
+		}
+	}
+	return attrs
+}
+
+func cacheResponse(cached *core.CachedEvent) any {
+	if cached == nil {
+		return nil
+	}
+
+	ttl := int(time.Until(cached.ExpiresAt) / time.Second)
+	if ttl < 1 {
+		ttl = 1
+	}
+	return map[string]any{
+		"data": cached.DataString,
+		"ttl":  ttl,
+	}
 }
 
 // authenticateRequest verifies the Pusher REST API request signature using the

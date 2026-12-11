@@ -332,18 +332,38 @@ func TestDashboardAppsCRUDAndTrigger(t *testing.T) {
 		t.Fatalf("Expected per-app host field to be omitted")
 	}
 
-	rrCreate := doReq(http.MethodPost, "/api/apps", map[string]string{"app_id": "app2"})
+	rrCreate := doReq(http.MethodPost, "/api/apps", map[string]any{
+		"app_id":             "app2",
+		"subscription_count": true,
+		"max_connections":    5,
+	})
 	if rrCreate.Code != http.StatusCreated {
 		t.Fatalf("POST /api/apps status = %d, body = %s", rrCreate.Code, rrCreate.Body.String())
 	}
+	if created := s.configManager.GetAppByID("app2"); created == nil || !created.SubscriptionCount || created.MaxConnections != 5 {
+		t.Fatalf("Expected app2 to enable subscription_count and set max_connections, got %+v", created)
+	}
 
 	rrUpdate := doReq(http.MethodPut, "/api/apps", map[string]any{
-		"app_id":          "app2",
-		"allowed_origins": []string{"https://example.com"},
-		"webhooks":        []string{},
+		"app_id":             "app2",
+		"allowed_origins":    []string{"https://example.com"},
+		"webhooks":           []string{},
+		"subscription_count": false,
+		"max_connections":    10,
 	})
 	if rrUpdate.Code != http.StatusOK {
 		t.Fatalf("PUT /api/apps status = %d, body = %s", rrUpdate.Code, rrUpdate.Body.String())
+	}
+	if updated := s.configManager.GetAppByID("app2"); updated == nil || updated.SubscriptionCount || updated.MaxConnections != 10 {
+		t.Fatalf("Expected app2 to disable subscription_count and update max_connections, got %+v", updated)
+	}
+
+	rrNegative := doReq(http.MethodPut, "/api/apps", map[string]any{
+		"app_id":          "app2",
+		"max_connections": -1,
+	})
+	if rrNegative.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /api/apps with negative max_connections status = %d, want 400", rrNegative.Code)
 	}
 
 	rrTrig := doReq(http.MethodPost, "/api/trigger", map[string]any{

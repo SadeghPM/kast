@@ -58,11 +58,13 @@ func (s *Server) handleAppsRouter(w http.ResponseWriter, r *http.Request) {
 
 func appResponse(app config.AppConfig) map[string]any {
 	return map[string]any{
-		"app_id":          app.AppID,
-		"app_key":         app.AppKey,
-		"app_secret":      app.AppSecret,
-		"allowed_origins": app.AllowedOrigins,
-		"webhooks":        app.Webhooks,
+		"app_id":             app.AppID,
+		"app_key":            app.AppKey,
+		"app_secret":         app.AppSecret,
+		"allowed_origins":    app.AllowedOrigins,
+		"webhooks":           app.Webhooks,
+		"subscription_count": app.SubscriptionCount,
+		"max_connections":    app.MaxConnections,
 	}
 }
 
@@ -93,7 +95,9 @@ func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
 }
 
 type CreateAppRequest struct {
-	AppID string `json:"app_id"`
+	AppID             string `json:"app_id"`
+	SubscriptionCount bool   `json:"subscription_count"`
+	MaxConnections    int    `json:"max_connections"`
 }
 
 func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +110,11 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.configManager.AddApp(config.AppConfig{AppID: req.AppID}); err != nil {
+	if err := s.configManager.AddApp(config.AppConfig{
+		AppID:             req.AppID,
+		SubscriptionCount: req.SubscriptionCount,
+		MaxConnections:    req.MaxConnections,
+	}); err != nil {
 		http.Error(w, err.Error(), appErrorStatus(err))
 		return
 	}
@@ -121,9 +129,11 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 }
 
 type UpdateAppRequest struct {
-	AppID          string   `json:"app_id"`
-	AllowedOrigins []string `json:"allowed_origins"`
-	Webhooks       []string `json:"webhooks"`
+	AppID             string   `json:"app_id"`
+	AllowedOrigins    []string `json:"allowed_origins"`
+	Webhooks          []string `json:"webhooks"`
+	SubscriptionCount bool     `json:"subscription_count"`
+	MaxConnections    int      `json:"max_connections"`
 }
 
 func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
@@ -136,7 +146,12 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.configManager.UpdateApp(req.AppID, req.AllowedOrigins, req.Webhooks); err != nil {
+	if err := s.configManager.UpdateApp(req.AppID, config.AppUpdate{
+		AllowedOrigins:    req.AllowedOrigins,
+		Webhooks:          req.Webhooks,
+		SubscriptionCount: req.SubscriptionCount,
+		MaxConnections:    req.MaxConnections,
+	}); err != nil {
 		http.Error(w, err.Error(), appErrorStatus(err))
 		return
 	}
@@ -199,7 +214,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "channel and event are required", http.StatusBadRequest)
 		return
 	}
-	if !core.IsValidChannelName(req.Channel) || len(req.Event) > 200 {
+	if !core.IsValidPublishChannelName(req.Channel) || len(req.Event) > 200 {
 		http.Error(w, "Invalid channel or event name", http.StatusBadRequest)
 		return
 	}
@@ -224,15 +239,12 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		dataStr = string(b)
 	}
 
-	if appHub := s.globalHub.GetAppHub(req.AppID); appHub != nil {
-		escapedData, err := json.Marshal(dataStr)
-		if err != nil {
-			http.Error(w, "Invalid data", http.StatusBadRequest)
-			return
-		}
-		message := core.MarshalEvent(req.Event, req.Channel, escapedData, "")
-		appHub.BroadcastToChannel(req.Channel, message, "")
+	escapedData, err := json.Marshal(dataStr)
+	if err != nil {
+		http.Error(w, "Invalid data", http.StatusBadRequest)
+		return
 	}
+	s.globalHub.GetOrCreateAppHub(req.AppID).PublishToChannel(req.Channel, req.Event, escapedData, dataStr, "")
 	s.globalHub.Debugger.Notify(req.AppID, "api_message", "", req.Channel, req.Event, dataStr)
 
 	w.WriteHeader(http.StatusOK)

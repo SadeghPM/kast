@@ -14,6 +14,12 @@ apps:
     app_secret: "my-app-secret-1"
     allowed_origins: ["*"]
     webhooks: []
+    # Opt in to pusher_internal:subscription_count frames, the
+    # subscription_count API attribute and webhooks.
+    subscription_count: false
+    # Maximum concurrent WebSocket connections for this app. 0 = unlimited.
+    # Connections over the limit are closed with code 4004.
+    max_connections: 0
   - app_id: "my-app-id-2"
     app_key: "my-app-key-2"
     app_secret: "my-app-secret-2"

@@ -10,8 +10,11 @@ const {
   createClient,
   disconnect,
   expectNoEvent,
+  openRawWithQuery,
   rawSubscribe,
+  signUserIn,
   tryConnectRaw,
+  waitForClose,
   waitForConnection,
   waitForEvent,
   waitForSubscription,
@@ -77,6 +80,37 @@ async function subscribeClient(client, name) {
   return { channel, members };
 }
 
+function makeUserClient(t, userData, options = {}) {
+  const client = makeClient(t, {
+    ...options,
+    overrides: {
+      ...(options.overrides || {}),
+      userAuthentication: {
+        customHandler: ({ socketId }, callback) => {
+          try {
+            callback(
+              null,
+              server.backends.compat.authenticateUser(socketId, userData),
+            );
+          } catch (err) {
+            callback(err);
+          }
+        },
+      },
+    },
+  });
+
+  return client;
+}
+
+async function signInUser(client) {
+  const success = waitForEvent(client.connection, 'message', {
+    predicate: (event) => event.event === 'pusher:signin_success',
+  });
+  client.signin();
+  return success;
+}
+
 describe('connection', () => {
   test('official pusher-js client connects and gets a valid socket id', async (t) => {
     const client = await makeConnectedClient(t);
@@ -92,14 +126,62 @@ describe('connection', () => {
     assert.notEqual(first.connection.socket_id, second.connection.socket_id);
   });
 
-  test('rejects an unknown app key before the WebSocket upgrade', async () => {
-    const result = await tryConnectRaw({
+  test('closes connections over the app connection quota with 4004', async (t) => {
+    const first = await connectRaw({ port: server.port, appKey: 'quota-key' });
+    t.after(() => first.close());
+
+    const { raw } = await openRawWithQuery({
+      port: server.port,
+      appKey: 'quota-key',
+    });
+    const close = await waitForClose(raw);
+    assert.equal(close.code, 4004);
+  });
+
+  test('closes an unknown app key with protocol code 4001', async () => {
+    const { raw } = await openRawWithQuery({
       port: server.port,
       appKey: 'missing-key',
     });
 
-    assert.equal(result.ok, false);
-    assert.equal(result.status, 404);
+    const close = await waitForClose(raw);
+    assert.equal(close.code, 4001);
+  });
+
+  test('rejects a missing protocol version with 4008', async () => {
+    const { raw } = await openRawWithQuery({
+      port: server.port,
+      appKey: 'compat-key',
+      query: 'client=compat&version=1.0.0',
+    });
+
+    const close = await waitForClose(raw);
+    assert.equal(close.code, 4008);
+  });
+
+  test('rejects a malformed protocol version with 4006', async () => {
+    const { raw } = await openRawWithQuery({
+      port: server.port,
+      appKey: 'compat-key',
+      query: 'protocol=not-a-number&client=compat&version=1.0.0',
+    });
+
+    const close = await waitForClose(raw);
+    assert.equal(close.code, 4006);
+  });
+
+  test('sends pusher:error and closes with 4007 for unsupported protocols', async () => {
+    const { raw } = await openRawWithQuery({
+      port: server.port,
+      appKey: 'compat-key',
+      query: 'protocol=3&client=compat&version=1.0.0',
+    });
+
+    const error = await raw.next('pusher:error');
+    assert.equal(JSON.parse(error.data).code, 4007);
+
+    const close = await waitForClose(raw);
+    assert.equal(close.code, 4007);
   });
 
   test('connection_established data is a JSON-encoded string with socket_id and activity_timeout', async (t) => {
@@ -476,6 +558,36 @@ describe('presence channels', () => {
     assert.equal(payload.code, 4009);
   });
 
+  test('signed-in users can subscribe when authorization omits channel_data', async (t) => {
+    const userId = channelName('presence-signin-user');
+    const client = makeUserClient(
+      t,
+      { id: userId, user_info: { name: 'Signed In' } },
+      {
+        authorizer: (channel, socketId, callback) => {
+          try {
+            callback(
+              false,
+              server.backends.compat.authorizeChannel(socketId, channel.name),
+            );
+          } catch (err) {
+            callback(true, err);
+          }
+        },
+      },
+    );
+    await waitForConnection(client);
+    await signInUser(client);
+
+    const name = channelName('presence-signin');
+    const { members } = await subscribeClient(client, name);
+
+    assert.equal(members.count, 1);
+    assert.equal(members.me.id, userId);
+    assert.deepEqual(members.me.info, { name: 'Signed In' });
+    assert.deepEqual(members.get(userId).info, { name: 'Signed In' });
+  });
+
   test('rejects malformed presence channel_data', async (t) => {
     const raw = await connectRaw({ port: server.port, appKey: 'compat-key' });
     t.after(() => raw.close());
@@ -501,6 +613,125 @@ describe('presence channels', () => {
 
     assert.match(payload.message, /Invalid channel_data/i);
     assert.equal(payload.code, 4009);
+  });
+});
+
+describe('users and watchlists', () => {
+  test('official pusher-js signs in and receives events on its server-to-user channel', async (t) => {
+    const userId = channelName('signed-in-user');
+    const client = makeUserClient(t, { id: userId });
+
+    await waitForConnection(client);
+    await signInUser(client);
+
+    assert.equal(client.user.user_data.id, userId);
+    await waitForSubscription(client.user.serverToUserChannel);
+
+    const eventPromise = waitForEvent(client.user, 'server-greeting');
+    const response = await server.backends.compat.sendToUser(
+      userId,
+      'server-greeting',
+      { hello: 'there' },
+    );
+    assert.equal(response.status, 200);
+
+    assert.deepEqual(await eventPromise, { hello: 'there' });
+  });
+
+  test('official pusher-js receives online and offline watchlist events', async (t) => {
+    const bobId = channelName('watch-bob');
+    const aliceId = channelName('watch-alice');
+
+    const bob = makeUserClient(t, { id: bobId });
+    await waitForConnection(bob);
+    await signInUser(bob);
+
+    const alice = makeUserClient(t, { id: aliceId, watchlist: [bobId] });
+    const onlinePromise = waitForEvent(alice.user.watchlist, 'online');
+    await waitForConnection(alice);
+    await signInUser(alice);
+
+    const online = await onlinePromise;
+    assert.deepEqual(online.user_ids, [bobId]);
+
+    const offlinePromise = waitForEvent(alice.user.watchlist, 'offline');
+    await disconnect(bob);
+
+    const offline = await offlinePromise;
+    assert.deepEqual(offline.user_ids, [bobId]);
+  });
+
+  test('official SDK terminateUserConnections closes a signed-in socket with 4009', async (t) => {
+    const userId = channelName('terminated-user');
+    const raw = await connectRaw({ port: server.port, appKey: 'compat-key' });
+    t.after(() => raw.close());
+
+    signUserIn(raw, JSON.stringify({ id: userId }));
+    await raw.next('pusher:signin_success');
+
+    const response = await server.backends.compat.terminateUserConnections(userId);
+    assert.equal(response.status, 200);
+
+    const close = await waitForClose(raw);
+    assert.equal(close.code, 4009);
+  });
+});
+
+describe('cache channels', () => {
+  test('pusher-js receives the cached event and cache_miss after subscribing', async (t) => {
+    const cachedChannel = channelName('cache');
+    await server.backends.compat.trigger(cachedChannel, 'state', {
+      value: 'cached',
+    });
+
+    const client = await makeConnectedClient(t);
+
+    const channel = client.subscribe(cachedChannel);
+    const cachedPromise = waitForEvent(channel, 'state');
+    await waitForSubscription(channel);
+    assert.deepEqual(await cachedPromise, { value: 'cached' });
+
+    const emptyChannel = channelName('cache-empty');
+    const empty = client.subscribe(emptyChannel);
+    const missPromise = waitForEvent(empty, 'pusher:cache_miss');
+    await waitForSubscription(empty);
+    assert.ok(await missPromise);
+  });
+});
+
+describe('subscription counts', () => {
+  test('opted-in apps send subscription_count to new subscribers', async (t) => {
+    const client = createClient({
+      port: server.port,
+      backend: server.backends.count,
+      key: 'count-key',
+    });
+    t.after(() => disconnect(client));
+    await waitForConnection(client);
+
+    const name = channelName('count');
+    const channel = client.subscribe(name);
+    const countPromise = waitForEvent(channel, 'pusher:subscription_count');
+    await waitForSubscription(channel);
+
+    const payload = await countPromise;
+    assert.equal(payload.subscription_count, 1);
+  });
+
+  test('apps without the opt-in do not send subscription_count', async (t) => {
+    const client = await makeConnectedClient(t);
+
+    const name = channelName('no-count');
+    const channel = client.subscribe(name);
+    const unexpected = waitForEvent(channel, 'pusher:subscription_count', {
+      timeout: 300,
+    }).then(
+      () => true,
+      () => false,
+    );
+
+    await waitForSubscription(channel);
+    assert.equal(await unexpected, false);
   });
 });
 
@@ -689,6 +920,132 @@ describe('REST API', () => {
   });
 });
 
+describe('REST channel queries', () => {
+  test('event info returns requested subscription_count and user_count', async (t) => {
+    const client = createClient({
+      port: server.port,
+      backend: server.backends.count,
+      key: 'count-key',
+    });
+    t.after(() => disconnect(client));
+    await waitForConnection(client);
+
+    const channel = channelName('info-count');
+    await waitForSubscription(client.subscribe(channel));
+
+    const response = await server.backends.count.trigger(
+      channel,
+      'event',
+      { ok: true },
+      { info: 'subscription_count' },
+    );
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.channels[channel].subscription_count, 1);
+
+    const presence = channelName('presence-info');
+    const presenceClient = makeClient(t, {
+      user: { id: channelName('presence-info-user'), info: { name: 'One' } },
+    });
+    await waitForConnection(presenceClient);
+    await subscribeClient(presenceClient, presence);
+
+    const presenceResponse = await server.backends.compat.trigger(
+      presence,
+      'event',
+      { ok: true },
+      { info: 'user_count' },
+    );
+    const presenceBody = await presenceResponse.json();
+    assert.equal(presenceBody.channels[presence].user_count, 1);
+  });
+
+  test('batch events return per-event info in order', async (t) => {
+    const client = createClient({
+      port: server.port,
+      backend: server.backends.count,
+      key: 'count-key',
+    });
+    t.after(() => disconnect(client));
+    await waitForConnection(client);
+
+    const first = channelName('batch-first');
+    const second = channelName('batch-second');
+    await waitForSubscription(client.subscribe(first));
+    await waitForSubscription(client.subscribe(second));
+
+    const response = await server.backends.count.triggerBatch([
+      {
+        channel: first,
+        name: 'first',
+        data: { n: 1 },
+        info: 'subscription_count',
+      },
+      { channel: second, name: 'second', data: { n: 2 } },
+    ]);
+    assert.equal(response.status, 200);
+
+    const body = await response.json();
+    assert.ok(Array.isArray(body.batch));
+    assert.equal(body.batch.length, 2);
+    assert.equal(body.batch[0].subscription_count, 1);
+    assert.deepEqual(body.batch[1], {});
+  });
+
+  test('lists and inspects presence channels with the official SDK', async (t) => {
+    const name = channelName('presence-query');
+    const firstUser = channelName('presence-query-user');
+    const secondUser = channelName('presence-query-other');
+
+    for (const id of [firstUser, secondUser]) {
+      const client = makeClient(t, { user: { id, info: { name: id } } });
+      await waitForConnection(client);
+      await subscribeClient(client, name);
+    }
+
+    const listResponse = await server.backends.compat.get({
+      path: '/channels',
+      params: { filter_by_prefix: 'presence-', info: 'user_count' },
+    });
+    assert.equal(listResponse.status, 200);
+    const list = await listResponse.json();
+    assert.equal(list.channels[name].user_count, 2);
+
+    const detailResponse = await server.backends.compat.get({
+      path: `/channels/${name}`,
+      params: { info: 'user_count' },
+    });
+    const detail = await detailResponse.json();
+    assert.equal(detail.occupied, true);
+    assert.equal(detail.user_count, 2);
+
+    const usersResponse = await server.backends.compat.get({
+      path: `/channels/${name}/users`,
+    });
+    const users = await usersResponse.json();
+    assert.deepEqual(
+      users.users.map((user) => user.id),
+      [firstUser, secondUser].sort(),
+    );
+  });
+
+  test('cache channel info returns the cached payload and TTL', async () => {
+    const name = channelName('cache-info');
+    await server.backends.compat.trigger(name, 'sync', { value: 'cached' });
+
+    const response = await server.backends.compat.get({
+      path: `/channels/${name}`,
+      params: { info: 'cache' },
+    });
+    assert.equal(response.status, 200);
+
+    const body = await response.json();
+    assert.equal(body.occupied, false);
+    assert.equal(body.cache.data, JSON.stringify({ value: 'cached' }));
+    assert.ok(body.cache.ttl > 0);
+  });
+});
+
 describe('webhooks', () => {
   test('sends channel_occupied and channel_vacated with a valid signature', async (t) => {
     const client = await makeConnectedClient(t);
@@ -710,6 +1067,44 @@ describe('webhooks', () => {
 
     assert.equal(webhooks.verifySignature(vacated.record, 'compat-secret'), true);
     assert.equal(channel.subscribed, false);
+  });
+
+  test('sends client_event webhooks with string data and the sender socket id', async (t) => {
+    const client = await makeConnectedClient(t);
+    const name = channelName('private-webhook-client');
+    const { channel } = await subscribeClient(client, name);
+
+    const webhookPromise = webhooks.waitFor(
+      (event) => event.name === 'client_event' && event.channel === name,
+    );
+    channel.trigger('client-typing', { user: 'john' });
+
+    const { event, record } = await webhookPromise;
+    assert.equal(event.event, 'client-typing');
+    assert.equal(event.data, '{"user":"john"}');
+    assert.equal(event.socket_id, client.connection.socket_id);
+    assert.equal(webhooks.verifySignature(record, 'compat-secret'), true);
+  });
+
+  test('sends subscription_count webhooks for opted-in apps', async (t) => {
+    const client = createClient({
+      port: server.port,
+      backend: server.backends.count,
+      key: 'count-key',
+    });
+    t.after(() => disconnect(client));
+    await waitForConnection(client);
+
+    const name = channelName('count-webhook');
+    const webhookPromise = webhooks.waitFor(
+      (event) =>
+        event.name === 'subscription_count' && event.channel === name,
+    );
+    await waitForSubscription(client.subscribe(name));
+
+    const { event, record } = await webhookPromise;
+    assert.equal(Number(event.subscription_count), 1);
+    assert.equal(webhooks.verifySignature(record, 'count-secret'), true);
   });
 
   test('sends member_added and member_removed webhooks', async (t) => {

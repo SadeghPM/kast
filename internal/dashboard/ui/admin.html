@@ -348,6 +348,20 @@
                                         <p class="field-hint">One <code>http(s)</code> URL per line, e.g. <code>https://example.com/webhooks/pusher</code>.</p>
                                     </div>
 
+                                    <div class="field">
+                                        <label for="overview-max-connections">Max connections</label>
+                                        <input class="input" id="overview-max-connections" type="number" min="0" step="1" inputmode="numeric">
+                                        <p class="field-hint">Maximum concurrent WebSocket connections for this app. Use <code>0</code> for unlimited; over-quota connections are closed with code <code>4004</code>.</p>
+                                    </div>
+
+                                    <div class="field">
+                                        <label class="checkbox-field" for="overview-subscription-count">
+                                            <input type="checkbox" id="overview-subscription-count">
+                                            <span>Enable subscription count</span>
+                                        </label>
+                                        <p class="field-hint">Sends <code>pusher_internal:subscription_count</code> events and webhooks, and exposes the <code>subscription_count</code> API attribute.</p>
+                                    </div>
+
                                     <div class="panel-actions">
                                         <button class="btn btn-primary" type="submit" id="btn-save-config">
                                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"></path><path d="M17 21v-8H7v8"></path><path d="M7 3v5h8"></path></svg>

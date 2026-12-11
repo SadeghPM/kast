@@ -3,7 +3,7 @@
 const Pusher = require('pusher-js');
 const WebSocket = require('ws');
 
-const { signChannelAuth } = require('./rest');
+const { hmac, signChannelAuth } = require('./rest');
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -404,6 +404,48 @@ async function connectRaw({ port, appKey = 'compat-key', origin }) {
   return raw;
 }
 
+async function openRawWithQuery({
+  port,
+  appKey = 'compat-key',
+  query = 'protocol=7&client=compat&version=1.0.0&flash=false',
+}) {
+  const url = `ws://127.0.0.1:${port}/app/${appKey}?${query}`;
+  const ws = new WebSocket(url);
+  const raw = new RawClient(ws);
+
+  await waitForOpen(ws);
+  return { raw, ws };
+}
+
+function waitForClose(raw, timeout = 3000) {
+  if (raw.closed) {
+    return Promise.resolve(raw.closeInfo);
+  }
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('Timed out waiting for the WebSocket to close'));
+    }, timeout);
+
+    raw.ws.once('close', (code, reason) => {
+      clearTimeout(timer);
+      resolve({ code, reason: reason ? reason.toString() : '' });
+    });
+  });
+}
+
+function signUserIn(
+  raw,
+  userData,
+  { key = 'compat-key', secret = 'compat-secret' } = {},
+) {
+  const auth = `${key}:${hmac(secret, `${raw.socketId}::user::${userData}`)}`;
+  raw.send({
+    event: 'pusher:signin',
+    data: { auth, user_data: userData },
+  });
+}
+
 function tryConnectRaw({ port, appKey, origin }) {
   const url = `ws://127.0.0.1:${port}/app/${appKey}?protocol=7&client=compat&version=1.0.0&flash=false`;
 
@@ -459,8 +501,11 @@ module.exports = {
   delay,
   disconnect,
   expectNoEvent,
+  openRawWithQuery,
   rawSubscribe,
+  signUserIn,
   tryConnectRaw,
+  waitForClose,
   waitForConnection,
   waitForEvent,
   waitForSubscription,

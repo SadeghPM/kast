@@ -88,6 +88,22 @@ type AppConfig struct {
 	AppSecret      string   `yaml:"app_secret"`
 	AllowedOrigins []string `yaml:"allowed_origins"`
 	Webhooks       []string `yaml:"webhooks"`
+	// SubscriptionCount enables the opt-in pusher_internal:subscription_count
+	// event and subscription_count info attribute for this app, mirroring the
+	// "Enable subscription count" dashboard setting on Pusher.
+	SubscriptionCount bool `yaml:"subscription_count"`
+	// MaxConnections caps concurrent WebSocket connections for this app.
+	// Zero or omitted means unlimited. Connections over the cap are closed
+	// with protocol code 4004 (application over connection quota).
+	MaxConnections int `yaml:"max_connections"`
+}
+
+// AppUpdate carries the mutable settings of an app.
+type AppUpdate struct {
+	AllowedOrigins    []string
+	Webhooks          []string
+	SubscriptionCount bool
+	MaxConnections    int
 }
 
 type Config struct {
@@ -277,6 +293,9 @@ func validateConfig(cfg *Config) error {
 		if strings.TrimSpace(app.AppSecret) == "" {
 			return fmt.Errorf("app %q: app_secret is required", app.AppID)
 		}
+		if app.MaxConnections < 0 {
+			return fmt.Errorf("app %q: max_connections must not be negative", app.AppID)
+		}
 		if _, exists := seenIDs[app.AppID]; exists {
 			return fmt.Errorf("duplicate app_id %q", app.AppID)
 		}
@@ -432,6 +451,10 @@ func (m *Manager) AddApp(app AppConfig) error {
 		return fmt.Errorf("%w: app_id must be a valid slug (lowercase letters, digits, hyphens, underscores, 2-64 chars)", ErrAppInvalid)
 	}
 
+	if app.MaxConnections < 0 {
+		return fmt.Errorf("%w: max_connections must not be negative", ErrAppInvalid)
+	}
+
 	if strings.TrimSpace(app.AppKey) == "" {
 		key, err := generateRandomHex(16)
 		if err != nil {
@@ -477,13 +500,17 @@ func (m *Manager) AddApp(app AppConfig) error {
 	return nil
 }
 
-func (m *Manager) UpdateApp(appID string, allowedOrigins []string, webhooks []string) error {
+func (m *Manager) UpdateApp(appID string, update AppUpdate) error {
 	if appID == "" {
 		return fmt.Errorf("%w: app_id is required", ErrAppInvalid)
 	}
 
-	allowedOrigins = normalizeNonEmptyStrings(allowedOrigins)
-	webhooks = normalizeStrings(webhooks)
+	if update.MaxConnections < 0 {
+		return fmt.Errorf("%w: max_connections must not be negative", ErrAppInvalid)
+	}
+
+	allowedOrigins := normalizeNonEmptyStrings(update.AllowedOrigins)
+	webhooks := normalizeStrings(update.Webhooks)
 	if err := ValidateWebhookURLs(webhooks); err != nil {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
@@ -493,6 +520,8 @@ func (m *Manager) UpdateApp(appID string, allowedOrigins []string, webhooks []st
 			if next.Apps[i].AppID == appID {
 				next.Apps[i].AllowedOrigins = cloneStrings(allowedOrigins)
 				next.Apps[i].Webhooks = cloneStrings(webhooks)
+				next.Apps[i].SubscriptionCount = update.SubscriptionCount
+				next.Apps[i].MaxConnections = update.MaxConnections
 				return nil
 			}
 		}

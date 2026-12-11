@@ -96,6 +96,18 @@ apps:
     app_secret: "other-secret"
     allowed_origins: ["*"]
     webhooks: []
+  - app_id: "count-app"
+    app_key: "count-key"
+    app_secret: "count-secret"
+    allowed_origins: ["*"]
+    webhooks: ${webhooks}
+    subscription_count: true
+  - app_id: "quota-app"
+    app_key: "quota-key"
+    app_secret: "quota-secret"
+    allowed_origins: ["*"]
+    webhooks: []
+    max_connections: 1
   - app_id: "30"
     app_key: "278d425bdf160c739803"
     app_secret: "7ad3773142a6692b25b8"
@@ -178,6 +190,18 @@ async function startServer({ webhookUrl } = {}) {
       appId: 'other-app',
       key: 'other-key',
       secret: 'other-secret',
+    }),
+    count: createBackend({
+      ...options,
+      appId: 'count-app',
+      key: 'count-key',
+      secret: 'count-secret',
+    }),
+    quota: createBackend({
+      ...options,
+      appId: 'quota-app',
+      key: 'quota-key',
+      secret: 'quota-secret',
     }),
     official: createBackend({
       ...options,

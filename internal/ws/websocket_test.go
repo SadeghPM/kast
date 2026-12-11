@@ -51,7 +51,7 @@ func connectWebSocket(ts *httptest.Server, appKey string) (*websocket.Conn, *htt
 }
 
 func connectWebSocketWithOrigin(ts *httptest.Server, appKey string, origin string) (*websocket.Conn, *http.Response, error) {
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/app/" + appKey
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/app/" + appKey + "?protocol=7&client=test&version=1.0.0"
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 5 * time.Second,
 	}
@@ -654,12 +654,20 @@ func TestAppNotFound(t *testing.T) {
 	ts, _, _, _, _ := setupTestServer()
 	defer ts.Close()
 
-	_, resp, err := connectWebSocket(ts, "invalid-app-key")
-	if err == nil {
-		t.Fatalf("Expected connection to fail for invalid app key")
+	ws, _, err := connectWebSocket(ts, "invalid-app-key")
+	if err != nil {
+		t.Fatalf("Expected WebSocket upgrade to succeed before the close code: %v", err)
 	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("Expected status %d, got %d", http.StatusNotFound, resp.StatusCode)
+	defer ws.Close()
+
+	ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = ws.ReadMessage()
+	closeErr, ok := err.(*websocket.CloseError)
+	if !ok {
+		t.Fatalf("Expected close error, got %v", err)
+	}
+	if closeErr.Code != errorCodeApplicationNotFound {
+		t.Errorf("Expected close code %d, got %d", errorCodeApplicationNotFound, closeErr.Code)
 	}
 }
 
@@ -1143,6 +1151,31 @@ func TestWebSocketOriginValidation(t *testing.T) {
 		t.Fatalf("Expected connection to succeed with no origin header, got error: %v", err)
 	}
 	ws.Close()
+
+	// Protocol errors are reported through the WebSocket close code, but the
+	// app's origin policy must still be enforced before upgrading.
+	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+	noProtocolURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/app/" + appKey1 + "?client=test&version=1.0.0"
+	_, resp, err = dialer.Dial(noProtocolURL, http.Header{"Origin": []string{"http://malicious.com"}})
+	if err == nil {
+		t.Fatal("Expected connection to fail with invalid origin on protocol error")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("Expected status %d for invalid origin on protocol error, got %v", http.StatusForbidden, resp)
+	}
+
+	// Without an origin header the upgrade succeeds and the missing protocol
+	// is reported through close code 4008.
+	ws, _, err = dialer.Dial(noProtocolURL, nil)
+	if err != nil {
+		t.Fatalf("Expected upgrade for protocol error without origin, got error: %v", err)
+	}
+	defer ws.Close()
+	ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = ws.ReadMessage()
+	if !websocket.IsCloseError(err, errorCodeNoProtocolVersion) {
+		t.Fatalf("Expected close code %d for missing protocol, got %v", errorCodeNoProtocolVersion, err)
+	}
 }
 
 // requireErrorCode decodes a pusher:error data payload and asserts that it

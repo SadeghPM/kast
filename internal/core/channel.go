@@ -1,7 +1,9 @@
 package core
 
 import (
+	"encoding/json"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -18,6 +20,16 @@ const (
 	// MaxPresenceUserIDLength bounds a presence user_id.
 	MaxPresenceUserIDLength = 128
 
+	// MaxUserIDLength bounds a user ID used for user authentication and
+	// server-to-user channels. It keeps the derived internal channel name
+	// within MaxChannelNameLength.
+	MaxUserIDLength = 128
+
+	// MaxWatchlistSize is the maximum number of user IDs accepted in a
+	// sign-in watchlist. Official Pusher accepts the first 100 IDs and then
+	// reports error code 4302.
+	MaxWatchlistSize = 100
+
 	// MaxChannelsPerConnection prevents a single connection from creating an
 	// unbounded number of channels.
 	MaxChannelsPerConnection = 100
@@ -26,7 +38,20 @@ const (
 	// for client-originated events on a single connection.
 	ClientEventLimit  = 100
 	ClientEventWindow = 10 * time.Second
+
+	// CacheTTL is how long the last event of a cache channel is retained.
+	// Official Pusher documents a TTL of up to 30 minutes.
+	CacheTTL = 30 * time.Minute
+
+	// CacheMissWebhookWindow de-duplicates cache_miss webhooks when several
+	// clients subscribe to the same empty cache channel in quick succession.
+	CacheMissWebhookWindow = time.Second
 )
+
+// ServerToUserChannelPrefix is the reserved channel prefix used by Pusher for
+// server-to-user messages. Clients may only subscribe to their own channel
+// after signing in.
+const ServerToUserChannelPrefix = "#server-to-user-"
 
 // channelNameRegex permits the characters allowed by the Pusher protocol:
 // letters, digits and _ - = @ , . ; (with the private-/presence- prefixes
@@ -41,4 +66,46 @@ func IsValidChannelName(name string) bool {
 		return false
 	}
 	return channelNameRegex.MatchString(name)
+}
+
+// IsValidUserID reports whether id can be used as a user identifier. Official
+// Pusher restricts user IDs to the same character set as channel names.
+func IsValidUserID(id string) bool {
+	if len(id) == 0 || len(id) > MaxUserIDLength {
+		return false
+	}
+	return channelNameRegex.MatchString(id)
+}
+
+func IsValidServerToUserChannel(name string) bool {
+	if !strings.HasPrefix(name, ServerToUserChannelPrefix) {
+		return false
+	}
+	return IsValidUserID(strings.TrimPrefix(name, ServerToUserChannelPrefix))
+}
+
+// IsValidPublishChannelName reports whether a channel may be published to by
+// the server. This includes the reserved server-to-user channels, which are
+// not addressable by clients directly.
+func IsValidPublishChannelName(name string) bool {
+	return IsValidChannelName(name) || IsValidServerToUserChannel(name)
+}
+
+// IsCacheChannel reports whether name uses one of the documented cache
+// channel prefixes.
+func IsCacheChannel(name string) bool {
+	return strings.HasPrefix(name, "cache-") ||
+		strings.HasPrefix(name, "private-cache-") ||
+		strings.HasPrefix(name, "private-encrypted-cache-") ||
+		strings.HasPrefix(name, "presence-cache-")
+}
+
+// CachedEvent is the last event published to a cache channel. DataString is
+// the payload as supplied to the HTTP API; WireData is the JSON-encoded string
+// form used on the WebSocket wire.
+type CachedEvent struct {
+	EventName  string
+	DataString string
+	WireData   json.RawMessage
+	ExpiresAt  time.Time
 }

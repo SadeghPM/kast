@@ -399,6 +399,11 @@ func TestManager_AddApp_TypedValidationErrors(t *testing.T) {
 	if !errors.Is(err, ErrAppInvalid) {
 		t.Errorf("Expected ErrAppInvalid for invalid slug, got: %v", err)
 	}
+
+	err = manager.AddApp(AppConfig{AppID: "negative-limit", MaxConnections: -1})
+	if !errors.Is(err, ErrAppInvalid) {
+		t.Errorf("Expected ErrAppInvalid for a negative max_connections, got: %v", err)
+	}
 }
 
 func TestManager_DeleteApp_TypedError(t *testing.T) {
@@ -413,7 +418,7 @@ func TestManager_DeleteApp_TypedError(t *testing.T) {
 func TestManager_UpdateApp_TypedError(t *testing.T) {
 	manager := NewManagerFromConfig(&Config{})
 
-	err := manager.UpdateApp("missing-app", nil, nil)
+	err := manager.UpdateApp("missing-app", AppUpdate{})
 	if !errors.Is(err, ErrAppNotFound) {
 		t.Errorf("Expected ErrAppNotFound, got: %v", err)
 	}
@@ -609,7 +614,12 @@ apps:
 	// Update app
 	origins := []string{"http://localhost:3000", "https://app.com"}
 	webhooks := []string{"https://example.com/w2"}
-	if err := manager.UpdateApp("test-app", origins, webhooks); err != nil {
+	if err := manager.UpdateApp("test-app", AppUpdate{
+		AllowedOrigins:    origins,
+		Webhooks:          webhooks,
+		SubscriptionCount: true,
+		MaxConnections:    250,
+	}); err != nil {
 		t.Fatalf("Expected UpdateApp to succeed, got error: %v", err)
 	}
 
@@ -624,6 +634,12 @@ apps:
 	if len(app.Webhooks) != 1 || app.Webhooks[0] != "https://example.com/w2" {
 		t.Errorf("Unexpected webhooks: %v", app.Webhooks)
 	}
+	if !app.SubscriptionCount {
+		t.Error("Expected subscription_count to be enabled")
+	}
+	if app.MaxConnections != 250 {
+		t.Errorf("MaxConnections = %d, want 250", app.MaxConnections)
+	}
 
 	// Verify disk persistence
 	manager2, err := NewManager(tempFile)
@@ -636,6 +652,12 @@ apps:
 	}
 	if len(diskApp.AllowedOrigins) != 2 || diskApp.AllowedOrigins[1] != "https://app.com" {
 		t.Errorf("Unexpected allowed origins on disk: %v", diskApp.AllowedOrigins)
+	}
+	if !diskApp.SubscriptionCount {
+		t.Error("Expected subscription_count to be persisted")
+	}
+	if diskApp.MaxConnections != 250 {
+		t.Errorf("Expected max_connections 250 on disk, got %d", diskApp.MaxConnections)
 	}
 }
 
@@ -702,7 +724,7 @@ func TestManager_UpdateAppCopiesInputSlices(t *testing.T) {
 
 	origins := []string{"https://one.example.com"}
 	webhooks := []string{"https://hooks.example.com"}
-	if err := manager.UpdateApp("app1", origins, webhooks); err != nil {
+	if err := manager.UpdateApp("app1", AppUpdate{AllowedOrigins: origins, Webhooks: webhooks}); err != nil {
 		t.Fatalf("Expected UpdateApp to succeed, got error: %v", err)
 	}
 
@@ -721,7 +743,7 @@ func TestManager_UpdateAppCopiesInputSlices(t *testing.T) {
 func TestManager_UpdateApp_NotFound(t *testing.T) {
 	manager := NewManagerFromConfig(&Config{})
 
-	err := manager.UpdateApp("non-existent", []string{"*"}, nil)
+	err := manager.UpdateApp("non-existent", AppUpdate{AllowedOrigins: []string{"*"}})
 	if err == nil {
 		t.Fatal("Expected error for updating non-existent app, got nil")
 	}

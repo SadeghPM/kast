@@ -25,7 +25,7 @@ By using Go's lightweight concurrency model, this server can handle thousands of
 - **Multi-Tenant**: Run multiple Laravel applications on a single server instance with isolated credentials.
 - **Admin Dashboard & Debug Console**: A built-in web interface to view active connections, debug channels, and send test events.
 - **Prometheus Metrics**: Built-in `/metrics` endpoint to monitor connections, channels, messages, and API errors.
-- **Secure**: Restrict connections per app using `allowed_origins`.
+- **Secure**: Restrict connections per app using `allowed_origins` and optional `max_connections` quotas.
 - **Easy Configuration**: Simple setup via a single `config.yaml` file.
 
 ---
@@ -69,6 +69,9 @@ apps:
     app_key: "your-app-key-1"
     app_secret: "your-app-secret-1"
     allowed_origins: ["http://localhost:3000", "https://your-production-app.com"]
+    # Optional: cap concurrent WebSocket connections for this app.
+    # 0 or omitted means unlimited; excess connections close with code 4004.
+    max_connections: 0
 ```
 
 > [!NOTE]

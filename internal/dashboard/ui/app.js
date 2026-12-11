@@ -94,6 +94,8 @@
     const toggleSecretButton = $('toggle-secret');
     const overviewOrigins = $('overview-origins');
     const overviewWebhooks = $('overview-webhooks');
+    const overviewMaxConnections = $('overview-max-connections');
+    const overviewSubscriptionCount = $('overview-subscription-count');
     const configForm = $('config-form');
     const configError = $('config-save-error');
     const configErrorText = $('config-save-error-text');
@@ -780,6 +782,8 @@
 
         overviewOrigins.value = (app.allowed_origins || []).join('\n');
         overviewWebhooks.value = (app.webhooks || []).join('\n');
+        overviewMaxConnections.value = String(app.max_connections || 0);
+        overviewSubscriptionCount.checked = Boolean(app.subscription_count);
 
         settingsAppLabel.textContent = app.app_id;
         dangerAppName.textContent = app.app_id;
@@ -835,6 +839,13 @@
 
         const origins = parseLines(overviewOrigins.value);
         const webhooks = parseLines(overviewWebhooks.value);
+        const maxConnections = Number(overviewMaxConnections.value || 0);
+
+        if (!Number.isInteger(maxConnections) || maxConnections < 0) {
+            showConfigError('Max connections must be a non-negative whole number.');
+            overviewMaxConnections.focus();
+            return;
+        }
 
         const invalidWebhook = webhooks.find((url) => {
             try {
@@ -860,7 +871,9 @@
                 body: JSON.stringify({
                     app_id: app.app_id,
                     allowed_origins: origins,
-                    webhooks
+                    webhooks,
+                    max_connections: maxConnections,
+                    subscription_count: overviewSubscriptionCount.checked
                 })
             });
 

@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -45,6 +46,48 @@ func TestAppHubRegistration(t *testing.T) {
 	if len(hub.clients) != 0 {
 		t.Errorf("Expected 0 clients, got %d", len(hub.clients))
 	}
+}
+
+func TestAppHubConnectionQuota(t *testing.T) {
+	limit := 2
+	globalHub := NewGlobalHub(nil, nil)
+	globalHub.SetAppSettingsProvider(func(string) (bool, int) { return false, limit })
+	hub := globalHub.GetOrCreateAppHub("test-app")
+	defer hub.Close()
+
+	first := testClient("1.1", 1)
+	second := testClient("2.2", 1)
+	third := testClient("3.3", 1)
+
+	if err := hub.RegisterClient(first); err != nil {
+		t.Fatalf("RegisterClient(first) error = %v", err)
+	}
+	if err := hub.RegisterClient(second); err != nil {
+		t.Fatalf("RegisterClient(second) error = %v", err)
+	}
+	if err := hub.RegisterClient(third); !errors.Is(err, ErrConnectionQuotaExceeded) {
+		t.Fatalf("RegisterClient(third) error = %v, want ErrConnectionQuotaExceeded", err)
+	}
+	if len(hub.clients) != 2 {
+		t.Fatalf("Registered clients = %d, want 2", len(hub.clients))
+	}
+
+	// A slot freed by a disconnect can be used by a new connection.
+	hub.UnregisterClient(first)
+	if err := hub.RegisterClient(third); err != nil {
+		t.Fatalf("RegisterClient(third) after disconnect error = %v", err)
+	}
+
+	// Zero disables the cap, including after a config reload.
+	limit = 0
+	fourth := testClient("4.4", 1)
+	if err := hub.RegisterClient(fourth); err != nil {
+		t.Fatalf("RegisterClient(fourth) with unlimited error = %v", err)
+	}
+
+	hub.UnregisterClient(second)
+	hub.UnregisterClient(third)
+	hub.UnregisterClient(fourth)
 }
 
 func TestAppHubSubscription(t *testing.T) {
@@ -249,7 +292,7 @@ func TestSubscribeAckIsQueuedBeforeChannelBroadcasts(t *testing.T) {
 		close(enqueued)
 	}()
 
-	_, accepted := hub.TrySubscribeWithAck(client, "ordering", nil, func(map[string]json.RawMessage) {
+	_, accepted := hub.TrySubscribeWithAck(client, "ordering", nil, func(SubscribeResult) {
 		close(started)
 		select {
 		case <-enqueued:

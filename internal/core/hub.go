@@ -2,11 +2,22 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"kast/internal/metrics"
+)
+
+// RegisterClient failures. Callers should report quota exhaustion to the
+// client through the WebSocket close code instead of using the generic
+// shutdown path.
+var (
+	ErrHubClosing              = errors.New("app hub is closing")
+	ErrConnectionQuotaExceeded = errors.New("app connection quota exceeded")
 )
 
 // ChannelMember holds data about a user subscribed to a presence channel.
@@ -25,7 +36,15 @@ type AppHub struct {
 	// channel. It is guarded by mu, so distinct-user checks and member_added
 	// /member_removed detection are O(1) instead of scanning every member.
 	presenceUsers map[string]map[string]int
-	dispatcher    WebhookDispatcher
+	// users maps an authenticated user ID to every connection signed in as
+	// that user. A user is online while this map has at least one connection.
+	users map[string]map[*Client]struct{}
+	// channelCache stores the last event for cache channels.
+	channelCache map[string]*CachedEvent
+	// cacheMissAt de-duplicates cache_miss webhooks per channel.
+	cacheMissAt map[string]time.Time
+	dispatcher  WebhookDispatcher
+	appSettings func() (subscriptionCount bool, maxConnections int)
 
 	registerMu sync.Mutex
 	closing    bool
@@ -42,6 +61,9 @@ func NewAppHub(appID string, dispatcher WebhookDispatcher) *AppHub {
 		clients:       make(map[string]*Client),
 		channels:      make(map[string]map[*Client]*ChannelMember),
 		presenceUsers: make(map[string]map[string]int),
+		users:         make(map[string]map[*Client]struct{}),
+		channelCache:  make(map[string]*CachedEvent),
+		cacheMissAt:   make(map[string]time.Time),
 		dispatcher:    dispatcher,
 	}
 }
@@ -104,9 +126,11 @@ func (h *AppHub) DispatchWebhook(events []WebhookEvent) {
 	h.dispatcher.Dispatch(h.appID, events)
 }
 
-// RegisterClient adds client to the hub. It returns silently, closing the
-// connection, when the hub is already shutting down.
-func (h *AppHub) RegisterClient(client *Client) bool {
+// RegisterClient adds client to the hub. It closes the connection when the
+// hub is shutting down or the socket ID is already registered. When the app's
+// connection quota is exhausted it returns ErrConnectionQuotaExceeded without
+// closing the connection, so the caller can send the protocol close code.
+func (h *AppHub) RegisterClient(client *Client) error {
 	h.registerMu.Lock()
 	if h.closing {
 		h.registerMu.Unlock()
@@ -114,7 +138,7 @@ func (h *AppHub) RegisterClient(client *Client) bool {
 		if client.Conn != nil {
 			client.Conn.Close()
 		}
-		return false
+		return ErrHubClosing
 	}
 
 	h.mu.Lock()
@@ -125,14 +149,21 @@ func (h *AppHub) RegisterClient(client *Client) bool {
 		if client.Conn != nil {
 			client.Conn.Close()
 		}
-		return false
+		return errors.New("client already registered")
+	}
+	if h.appSettings != nil {
+		if _, limit := h.appSettings(); limit > 0 && len(h.clients) >= limit {
+			h.mu.Unlock()
+			h.registerMu.Unlock()
+			return ErrConnectionQuotaExceeded
+		}
 	}
 	h.clients[client.SocketID] = client
 	metrics.ActiveConnections.WithLabelValues(h.appID).Inc()
 	h.clientsWG.Add(1)
 	h.mu.Unlock()
 	h.registerMu.Unlock()
-	return true
+	return nil
 }
 
 func (h *AppHub) UnregisterClient(client *Client) {
@@ -158,6 +189,7 @@ func (h *AppHub) UnregisterClient(client *Client) {
 	for _, channelName := range channelsToRemove {
 		h.removeClientFromChannel(client, channelName)
 	}
+	h.removeUserClientLocked(client)
 	h.mu.Unlock()
 
 	client.CloseSend()
@@ -194,6 +226,10 @@ func (h *AppHub) removeClientFromChannel(client *Client, channel string) {
 	// O(1) lookup instead of a scan over every remaining member.
 	if member != nil && h.removePresenceUserLocked(channel, member.UserID) {
 		h.broadcastMemberRemovedLocked(channel, member.UserID, "")
+	}
+
+	if member == nil {
+		h.dispatchSubscriptionCountLocked(channel)
 	}
 
 	if len(subscribers) == 0 {
@@ -264,15 +300,23 @@ func (h *AppHub) TrySubscribe(client *Client, channel string, member *ChannelMem
 	return h.trySubscribe(client, channel, member, nil)
 }
 
+// SubscribeResult is the state needed to acknowledge a subscription. Cache is
+// only set for cache channels that currently hold a live cached event.
+type SubscribeResult struct {
+	Members           map[string]json.RawMessage
+	SubscriptionCount int
+	Cache             *CachedEvent
+}
+
 // TrySubscribeWithAck behaves like TrySubscribe but invokes ack while the hub
 // lock is still held, immediately after the client is added. That guarantees
 // the subscription_succeeded frame is queued before any broadcast to the
 // channel can see the new subscriber.
-func (h *AppHub) TrySubscribeWithAck(client *Client, channel string, member *ChannelMember, ack func(members map[string]json.RawMessage)) (isNewUser, accepted bool) {
+func (h *AppHub) TrySubscribeWithAck(client *Client, channel string, member *ChannelMember, ack func(SubscribeResult)) (isNewUser, accepted bool) {
 	return h.trySubscribe(client, channel, member, ack)
 }
 
-func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMember, ack func(members map[string]json.RawMessage)) (isNewUser, accepted bool) {
+func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMember, ack func(SubscribeResult)) (isNewUser, accepted bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -328,8 +372,24 @@ func (h *AppHub) trySubscribe(client *Client, channel string, member *ChannelMem
 		h.presenceUsers[channel][member.UserID]++
 	}
 
+	result := SubscribeResult{
+		Members:           h.presenceMembersLocked(channel),
+		SubscriptionCount: len(h.channels[channel]),
+	}
+	if IsCacheChannel(channel) {
+		now := time.Now()
+		result.Cache = h.liveCacheLocked(channel, now)
+		if result.Cache == nil && h.allowCacheMissWebhookLocked(channel, now) {
+			h.DispatchWebhook([]WebhookEvent{
+				{Name: "cache_miss", Channel: channel},
+			})
+		}
+	}
+	if member == nil && !alreadySubscribed {
+		h.dispatchSubscriptionCountLocked(channel)
+	}
 	if ack != nil {
-		ack(h.presenceMembersLocked(channel))
+		ack(result)
 	}
 	if member != nil && isNewUser {
 		userInfo := member.UserInfo
@@ -443,12 +503,280 @@ func (h *AppHub) BroadcastToChannel(channel string, message []byte, excludeSocke
 	}
 }
 
+// PublishToChannel broadcasts a server-originated event. When the destination
+// is a cache channel the event also becomes the channel's cached event, with
+// the last published event replacing any previous one.
+func (h *AppHub) PublishToChannel(channel, eventName string, wireData json.RawMessage, dataString, excludeSocketID string) {
+	if IsCacheChannel(channel) {
+		h.mu.Lock()
+		now := time.Now()
+		h.channelCache[channel] = &CachedEvent{
+			EventName:  eventName,
+			DataString: dataString,
+			WireData:   append(json.RawMessage(nil), wireData...),
+			ExpiresAt:  now.Add(CacheTTL),
+		}
+		delete(h.cacheMissAt, channel)
+		h.cleanupExpiredCacheLocked(now)
+		h.mu.Unlock()
+	}
+
+	h.BroadcastToChannel(channel, MarshalEvent(eventName, channel, wireData, ""), excludeSocketID)
+}
+
+// ChannelInfo is a point-in-time snapshot used by the HTTP channel API.
+type ChannelInfo struct {
+	Occupied          bool
+	UserCount         int
+	SubscriptionCount int
+	Cache             *CachedEvent
+}
+
+// ChannelInfo returns the current state of a channel.
+func (h *AppHub) ChannelInfo(channel string) ChannelInfo {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	info := ChannelInfo{
+		UserCount:         len(h.presenceUsers[channel]),
+		SubscriptionCount: len(h.channels[channel]),
+		Cache:             h.liveCacheLocked(channel, time.Now()),
+	}
+	info.Occupied = info.SubscriptionCount > 0
+	return info
+}
+
+// ChannelNames returns the names of occupied channels matching prefix,
+// sorted for deterministic API responses.
+func (h *AppHub) ChannelNames(prefix string) []string {
+	h.mu.RLock()
+	names := make([]string, 0, len(h.channels))
+	for name, subscribers := range h.channels {
+		if len(subscribers) > 0 && strings.HasPrefix(name, prefix) {
+			names = append(names, name)
+		}
+	}
+	h.mu.RUnlock()
+
+	sort.Strings(names)
+	return names
+}
+
+// PresenceUserIDs returns the distinct user IDs subscribed to a presence
+// channel, sorted for deterministic API responses.
+func (h *AppHub) PresenceUserIDs(channel string) []string {
+	h.mu.RLock()
+	ids := make([]string, 0, len(h.presenceUsers[channel]))
+	for id := range h.presenceUsers[channel] {
+		ids = append(ids, id)
+	}
+	h.mu.RUnlock()
+
+	sort.Strings(ids)
+	return ids
+}
+
+// WatchlistStatus lists the watched users that are currently online and
+// offline. It is returned when a user signs in so the client starts with an
+// accurate view of its watchlist.
+type WatchlistStatus struct {
+	Online  []string
+	Offline []string
+}
+
+// SignIn associates a connection with an authenticated user. It returns false
+// when the connection is already associated with a different user. The first
+// connection for a user marks that user online and notifies their watchers.
+func (h *AppHub) SignIn(client *Client, userID string, userData json.RawMessage, watchlist []string) (WatchlistStatus, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if existing, ok := h.clients[client.SocketID]; !ok || existing != client {
+		return WatchlistStatus{}, false
+	}
+	if client.UserID != "" && client.UserID != userID {
+		return WatchlistStatus{}, false
+	}
+
+	becameOnline := false
+	if client.UserID == "" {
+		client.UserID = userID
+		clients := h.users[userID]
+		if clients == nil {
+			clients = make(map[*Client]struct{})
+			h.users[userID] = clients
+		}
+		becameOnline = len(clients) == 0
+		clients[client] = struct{}{}
+	}
+
+	client.UserData = append(json.RawMessage(nil), userData...)
+	client.watchlist = make(map[string]struct{}, len(watchlist))
+	for _, id := range watchlist {
+		client.watchlist[id] = struct{}{}
+	}
+
+	status := WatchlistStatus{}
+	for id := range client.watchlist {
+		if len(h.users[id]) > 0 {
+			status.Online = append(status.Online, id)
+		} else {
+			status.Offline = append(status.Offline, id)
+		}
+	}
+	sort.Strings(status.Online)
+	sort.Strings(status.Offline)
+
+	if becameOnline {
+		h.notifyWatchersLocked(userID, true, client)
+	}
+	return status, true
+}
+
+// SignedInUser returns the authenticated user ID and a copy of the raw
+// user_data for client. Both are empty when the connection is not signed in.
+func (h *AppHub) SignedInUser(client *Client) (string, json.RawMessage) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	return client.UserID, append(json.RawMessage(nil), client.UserData...)
+}
+
+// removeUserClientLocked removes a connection from its user's registry and
+// reports the user offline when it was their last connection. It must be
+// called with h.mu.Lock() held.
+func (h *AppHub) removeUserClientLocked(client *Client) {
+	userID := client.UserID
+	if userID == "" {
+		return
+	}
+
+	clients := h.users[userID]
+	if clients != nil {
+		delete(clients, client)
+		if len(clients) == 0 {
+			delete(h.users, userID)
+			h.notifyWatchersLocked(userID, false, nil)
+		}
+	}
+
+	client.UserID = ""
+	client.UserData = nil
+	client.watchlist = nil
+}
+
+// notifyWatchersLocked sends a watchlist online/offline transition to every
+// signed-in connection watching userID. It must be called with h.mu held.
+func (h *AppHub) notifyWatchersLocked(userID string, online bool, exclude *Client) {
+	name := "offline"
+	if online {
+		name = "online"
+	}
+	payload := MarshalEvent(
+		"pusher_internal:watchlist_events",
+		"",
+		EncodeDataString(map[string]any{
+			"events": []map[string]any{
+				{"name": name, "user_ids": []string{userID}},
+			},
+		}),
+		"",
+	)
+
+	for _, client := range h.clients {
+		if client == exclude || client.watchlist == nil {
+			continue
+		}
+		if _, watched := client.watchlist[userID]; watched {
+			client.TrySend(payload)
+		}
+	}
+}
+
+// TerminateUserConnections closes every connection signed in as userID. It
+// returns the number of connections that were targeted.
+func (h *AppHub) TerminateUserConnections(userID string) int {
+	h.mu.RLock()
+	clients := make([]*Client, 0, len(h.users[userID]))
+	for client := range h.users[userID] {
+		clients = append(clients, client)
+	}
+	h.mu.RUnlock()
+
+	for _, client := range clients {
+		if client.Conn != nil {
+			client.CloseWithCode(4009, "Connection is unauthorized.")
+		} else {
+			// Clients without a connection are only used in tests.
+			h.UnregisterClient(client)
+		}
+	}
+	return len(clients)
+}
+
+// liveCacheLocked returns the cached event for a channel if it has not
+// expired, deleting stale entries as a side effect. It must be called with
+// h.mu held.
+func (h *AppHub) liveCacheLocked(channel string, now time.Time) *CachedEvent {
+	cached, ok := h.channelCache[channel]
+	if !ok {
+		return nil
+	}
+	if !now.Before(cached.ExpiresAt) {
+		delete(h.channelCache, channel)
+		return nil
+	}
+	copy := *cached
+	return &copy
+}
+
+// allowCacheMissWebhookLocked de-duplicates cache_miss webhooks for clients
+// subscribing to the same empty cache channel at nearly the same time.
+func (h *AppHub) allowCacheMissWebhookLocked(channel string, now time.Time) bool {
+	if last, ok := h.cacheMissAt[channel]; ok && now.Sub(last) < CacheMissWebhookWindow {
+		return false
+	}
+	h.cacheMissAt[channel] = now
+	return true
+}
+
+// dispatchSubscriptionCountLocked emits the subscription_count webhook when
+// the app has the feature enabled. Presence channels are excluded, matching
+// the official webhook behaviour. It must be called with h.mu held.
+func (h *AppHub) dispatchSubscriptionCountLocked(channel string) {
+	if h.appSettings == nil {
+		return
+	}
+	if enabled, _ := h.appSettings(); !enabled {
+		return
+	}
+	count := len(h.channels[channel])
+	h.DispatchWebhook([]WebhookEvent{
+		{
+			Name:              "subscription_count",
+			Channel:           channel,
+			SubscriptionCount: &count,
+		},
+	})
+}
+
+// cleanupExpiredCacheLocked removes expired cache entries. It must be called
+// with h.mu held.
+func (h *AppHub) cleanupExpiredCacheLocked(now time.Time) {
+	for channel, cached := range h.channelCache {
+		if !now.Before(cached.ExpiresAt) {
+			delete(h.channelCache, channel)
+		}
+	}
+}
+
 // GlobalHub manages all AppHubs across the server.
 type GlobalHub struct {
 	mu         sync.RWMutex
 	appHubs    map[string]*AppHub // map AppID to AppHub
 	dispatcher WebhookDispatcher
 	Debugger   DebugNotifier
+	appSettings func(appID string) (subscriptionCount bool, maxConnections int)
 }
 
 func NewGlobalHub(dispatcher WebhookDispatcher, debugger DebugNotifier) *GlobalHub {
@@ -465,6 +793,13 @@ func NewGlobalHub(dispatcher WebhookDispatcher, debugger DebugNotifier) *GlobalH
 	}
 }
 
+func (gh *GlobalHub) SetAppSettingsProvider(provider func(appID string) (subscriptionCount bool, maxConnections int)) {
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+
+	gh.appSettings = provider
+}
+
 func (gh *GlobalHub) GetOrCreateAppHub(appID string) *AppHub {
 	gh.mu.Lock()
 	defer gh.mu.Unlock()
@@ -474,6 +809,10 @@ func (gh *GlobalHub) GetOrCreateAppHub(appID string) *AppHub {
 	}
 
 	newHub := NewAppHub(appID, gh.dispatcher)
+	if provider := gh.appSettings; provider != nil {
+		id := appID
+		newHub.appSettings = func() (bool, int) { return provider(id) }
+	}
 	gh.appHubs[appID] = newHub
 	return newHub
 }

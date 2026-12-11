@@ -59,7 +59,8 @@ Useful environment variables:
 - `auth_timestamp` replay window (600 seconds)
 - Signing of all query parameters, including tamper detection
 - 10 KB event data limit
-- Numeric `pusher:error` codes
+- Numeric `pusher:error` and close codes, including per-app connection
+  quota (`4004`)
 - Webhook `channel_occupied` / `channel_vacated` / `member_added` /
   `member_removed`, including `X-Pusher-Signature` verification
 - Invalid JSON and unknown-event resilience
@@ -68,7 +69,7 @@ Useful environment variables:
 
 - Dashboard and admin HTTP APIs
 - Reconnection and automatic resubscription
-- Rate limits and connection quotas
+- Rate limits
 - Encrypted channels and user sign-in / watchlist events
 
 ## Why not run the official `pusher-js` integration tests directly?

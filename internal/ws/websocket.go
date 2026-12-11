@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,14 +35,33 @@ const (
 	// errorCodeApplicationNotFound is the Pusher protocol code for an app
 	// that no longer exists (for example, after it was removed from config).
 	errorCodeApplicationNotFound = 4001
+	// errorCodeConnectionQuotaExceeded is the Pusher protocol code for an app
+	// that has reached its configured concurrent-connection limit.
+	errorCodeConnectionQuotaExceeded = 4004
+	// errorCodeInvalidVersionFormat and errorCodeUnsupportedProtocol describe
+	// invalid protocol query parameters.
+	errorCodeInvalidVersionFormat = 4006
+	errorCodeUnsupportedProtocol  = 4007
+	errorCodeNoProtocolVersion    = 4008
 	// errorCodeUnauthorized is the Pusher protocol code for authentication
 	// failures. See the Pusher Channels Protocol documentation.
 	errorCodeUnauthorized = 4009
 	// errorCodeOverCapacity reports that a channel cannot accept more members.
 	errorCodeOverCapacity = 4100
+	// errorCodePongNotReceived is sent when the client stops responding to
+	// connection pings.
+	errorCodePongNotReceived = 4201
 	// errorCodeClientEventRateLimit reports that client events are arriving
 	// faster than the per-connection limit allows.
 	errorCodeClientEventRateLimit = 4301
+	// errorCodeWatchlistLimit reports that a watchlist was truncated to the
+	// official 100-user limit.
+	errorCodeWatchlistLimit = 4302
+
+	// earliestSupportedProtocol and latestSupportedProtocol bound the protocol
+	// versions this server implements. Protocols 1-3 are retired by Pusher.
+	earliestSupportedProtocol = 4
+	latestSupportedProtocol   = 7
 )
 
 type PusherEvent struct {
@@ -57,6 +78,17 @@ type PusherSubscribeData struct {
 
 type PusherUnsubscribeData struct {
 	Channel string `json:"channel"`
+}
+
+type PusherSigninData struct {
+	Auth     string `json:"auth"`
+	UserData string `json:"user_data"`
+}
+
+type SigninUserData struct {
+	ID        json.RawMessage   `json:"id"`
+	UserInfo  json.RawMessage   `json:"user_info,omitempty"`
+	Watchlist []json.RawMessage `json:"watchlist,omitempty"`
 }
 
 type ChannelData struct {
@@ -77,7 +109,7 @@ func (c *ChannelData) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	userID, err := parsePresenceUserID(raw.UserID)
+	userID, err := parseUserID(raw.UserID)
 	if err != nil {
 		return err
 	}
@@ -87,7 +119,7 @@ func (c *ChannelData) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func parsePresenceUserID(raw json.RawMessage) (string, error) {
+func parseUserID(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
 		return "", fmt.Errorf("user_id is required")
 	}
@@ -160,21 +192,31 @@ func NewServer(globalHub *core.GlobalHub, manager *config.Manager) *Server {
 }
 
 func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey string) {
+	protocol, protocolErr := negotiateProtocol(r)
 	appCfg := s.configManager.GetAppByKey(appKey)
-
-	if appCfg == nil {
-		http.Error(w, "App not found", http.StatusNotFound)
-		return
+	if appCfg != nil {
+		// The shared upgrader reads allowed origins from the request context,
+		// set once here so a single Upgrader serves every connection without
+		// being reallocated per connection. Set it before the error path too,
+		// so a rejected connection still enforces the app's origin policy.
+		r = r.WithContext(context.WithValue(r.Context(), allowedOriginsKey{}, appCfg.AllowedOrigins))
 	}
 
-	// The shared upgrader reads allowed origins from the request context,
-	// set once below, so a single Upgrader serves every connection without
-	// being reallocated per connection.
-	r = r.WithContext(context.WithValue(r.Context(), allowedOriginsKey{}, appCfg.AllowedOrigins))
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		slog.Error("WebSocket upgrade failed", "error", err)
-		s.globalHub.Debugger.Notify(appCfg.AppID, "connection_error", "", "", "WebSocket upgrade failed", err.Error())
+		if appCfg != nil {
+			s.globalHub.Debugger.Notify(appCfg.AppID, "connection_error", "", "", "WebSocket upgrade failed", err.Error())
+		}
+		return
+	}
+
+	if protocolErr != nil {
+		s.closeWithError(conn, protocolErr.code, protocolErr.message, protocol)
+		return
+	}
+	if appCfg == nil {
+		s.closeWithError(conn, errorCodeApplicationNotFound, "Application does not exist.", protocol)
 		return
 	}
 
@@ -182,17 +224,22 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey 
 	socketID := generateSocketID()
 
 	client := core.NewClient(appHub, conn, socketID)
-	if !appHub.RegisterClient(client) {
+	if err := appHub.RegisterClient(client); err != nil {
+		if errors.Is(err, core.ErrConnectionQuotaExceeded) {
+			s.closeWithError(conn, errorCodeConnectionQuotaExceeded, "Application is over connection quota.", protocol)
+		}
 		return
+	}
+
+	establishedData := map[string]any{"socket_id": socketID}
+	if protocol >= 7 {
+		establishedData["activity_timeout"] = int(pongWait.Seconds())
 	}
 
 	establishedPayload := core.MarshalEvent(
 		"pusher:connection_established",
 		"",
-		core.EncodeDataString(map[string]any{
-			"socket_id":        socketID,
-			"activity_timeout": int(pongWait.Seconds()),
-		}),
+		core.EncodeDataString(establishedData),
 		"",
 	)
 	// TrySend: if the send buffer is full the connection is unusable anyway,
@@ -203,6 +250,75 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey 
 
 	go s.writePump(client)
 	go s.readPump(client, appKey)
+}
+
+// negotiateProtocol validates the protocol query parameter. A missing
+// protocol is rejected with 4008, a non-numeric one with 4006, and versions
+// this server does not implement with 4007.
+func negotiateProtocol(r *http.Request) (int, *protocolError) {
+	raw := r.URL.Query().Get("protocol")
+	if raw == "" {
+		return 0, &protocolError{
+			code:    errorCodeNoProtocolVersion,
+			message: "No protocol version supplied.",
+		}
+	}
+
+	version, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, &protocolError{
+			code:    errorCodeInvalidVersionFormat,
+			message: "Invalid protocol version format.",
+		}
+	}
+	if version < earliestSupportedProtocol || version > latestSupportedProtocol {
+		return version, &protocolError{
+			code:    errorCodeUnsupportedProtocol,
+			message: "Unsupported protocol version.",
+		}
+	}
+	return version, nil
+}
+
+type protocolError struct {
+	code    int
+	message string
+}
+
+// closeWithError sends a pusher:error event for legacy clients that cannot
+// consume close codes, then closes the connection with the given protocol
+// close code.
+func (s *Server) closeWithError(conn *websocket.Conn, code int, message string, protocol int) {
+	defer conn.Close()
+
+	if protocol > 0 && protocol < 6 {
+		conn.SetWriteDeadline(time.Now().Add(writeWait))
+		_ = conn.WriteMessage(websocket.TextMessage, core.MarshalEvent(
+			"pusher:error",
+			"",
+			core.EncodeDataString(map[string]any{
+				"message": message,
+				"code":    code,
+			}),
+			"",
+		))
+	}
+
+	closeWithCode(conn, code, message)
+}
+
+// closeWithCode closes a connection with a protocol close code without
+// emitting an error event. It is used for runtime failures such as a missing
+// pong, where the code carries the failure reason.
+func closeWithCode(conn *websocket.Conn, code int, message string) {
+	if len(message) > 120 {
+		message = message[:120]
+	}
+	_ = conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, message),
+		time.Now().Add(writeWait),
+	)
 }
 
 var socketIDCounter uint64
@@ -231,6 +347,10 @@ func (s *Server) readPump(client *core.Client, appKey string) {
 	for {
 		_, message, err := client.Conn.ReadMessage()
 		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				closeWithCode(client.Conn, errorCodePongNotReceived, "Pong reply not received.")
+			}
 			if websocket.IsUnexpectedCloseError(err,
 				websocket.CloseNormalClosure,
 				websocket.CloseGoingAway,
@@ -334,7 +454,16 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 		s.sendError(client, 0, "Invalid subscribe data: missing channel.")
 		return
 	}
-	if !core.IsValidChannelName(subData.Channel) {
+	isServerToUser := strings.HasPrefix(subData.Channel, core.ServerToUserChannelPrefix)
+	if isServerToUser {
+		// The reserved user channel may only be joined by the signed-in user
+		// it belongs to. It does not use a channel authorization signature.
+		signedInID, _ := client.AppHub.SignedInUser(client)
+		if signedInID == "" || subData.Channel != core.ServerToUserChannelPrefix+signedInID {
+			s.sendError(client, errorCodeUnauthorized, "Not authorized to subscribe to this user channel.")
+			return
+		}
+	} else if !core.IsValidChannelName(subData.Channel) {
 		s.sendError(client, 0, "Invalid channel name.")
 		return
 	}
@@ -357,25 +486,54 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 		}
 
 		if isPresence {
+			signedInID, rawUserData := client.AppHub.SignedInUser(client)
+
+			userID := ""
+			userInfo := json.RawMessage(nil)
+
 			if subData.ChannelData == "" {
-				s.sendError(client, errorCodeUnauthorized, "Presence channels require channel_data.")
-				return
-			}
-			if len(subData.ChannelData) > core.MaxPresenceChannelDataBytes {
-				s.sendError(client, errorCodeUnauthorized, "channel_data is too large.")
-				return
+				// Official clients allow a signed-in user to join a presence
+				// channel with an authorization response that omits
+				// channel_data. The user authentication object then supplies
+				// both the member id and user_info.
+				if signedInID == "" {
+					s.sendError(client, errorCodeUnauthorized, "Presence channels require channel_data or a signed-in user.")
+					return
+				}
+				userID = signedInID
+			} else {
+				if len(subData.ChannelData) > core.MaxPresenceChannelDataBytes {
+					s.sendError(client, errorCodeUnauthorized, "channel_data is too large.")
+					return
+				}
+
+				var presenceData ChannelData
+				if err := json.Unmarshal([]byte(subData.ChannelData), &presenceData); err != nil || presenceData.UserID == "" {
+					s.sendError(client, errorCodeUnauthorized, "Invalid channel_data for presence channel.")
+					return
+				}
+				if len(presenceData.UserID) > core.MaxPresenceUserIDLength {
+					s.sendError(client, errorCodeUnauthorized, "Presence user_id is too long.")
+					return
+				}
+				if len(presenceData.UserInfo) > core.MaxPresenceUserInfoBytes {
+					s.sendError(client, errorCodeUnauthorized, "Presence user_info is too large.")
+					return
+				}
+				userID = presenceData.UserID
+				userInfo = presenceData.UserInfo
 			}
 
-			var presenceData ChannelData
-			if err := json.Unmarshal([]byte(subData.ChannelData), &presenceData); err != nil || presenceData.UserID == "" {
-				s.sendError(client, errorCodeUnauthorized, "Invalid channel_data for presence channel.")
-				return
+			if len(userInfo) == 0 && signedInID != "" && signedInID == userID {
+				// A signed-in user's user_data.user_info is shared with the
+				// presence channels they join when channel_data omits it.
+				// Supplying user_info in channel_data overrides it.
+				var signinUser SigninUserData
+				if err := json.Unmarshal(rawUserData, &signinUser); err == nil {
+					userInfo = signinUser.UserInfo
+				}
 			}
-			if len(presenceData.UserID) > core.MaxPresenceUserIDLength {
-				s.sendError(client, errorCodeUnauthorized, "Presence user_id is too long.")
-				return
-			}
-			if len(presenceData.UserInfo) > core.MaxPresenceUserInfoBytes {
+			if len(userInfo) > core.MaxPresenceUserInfoBytes {
 				s.sendError(client, errorCodeUnauthorized, "Presence user_info is too large.")
 				return
 			}
@@ -384,24 +542,55 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 			// counts distinct user IDs rather than connections.
 
 			member = &core.ChannelMember{
-				UserID:   presenceData.UserID,
-				UserInfo: presenceData.UserInfo,
+				UserID:   userID,
+				UserInfo: userInfo,
 			}
 		}
 	}
 
-	ack := func(members map[string]json.RawMessage) {
+	ack := func(result core.SubscribeResult) {
 		if isPresence {
-			s.sendPresenceSubscriptionSuccess(client, subData.Channel, members)
-			return
+			s.sendPresenceSubscriptionSuccess(client, subData.Channel, result.Members)
+		} else {
+			client.TrySend(core.MarshalEvent(
+				"pusher_internal:subscription_succeeded",
+				subData.Channel,
+				json.RawMessage(`"{}"`),
+				"",
+			))
+			// Subscription counts are an opt-in app setting on Pusher. When
+			// enabled, the count is pushed after the subscription succeeds.
+			if appCfg.SubscriptionCount {
+				client.TrySend(core.MarshalEvent(
+					"pusher_internal:subscription_count",
+					subData.Channel,
+					core.EncodeDataString(map[string]any{
+						"subscription_count": result.SubscriptionCount,
+					}),
+					"",
+				))
+			}
 		}
-		successPayload := core.MarshalEvent(
-			"pusher_internal:subscription_succeeded",
-			subData.Channel,
-			json.RawMessage(`"{}"`),
-			"",
-		)
-		client.TrySend(successPayload)
+
+		// Cache channels deliver their last event, or a cache miss, directly
+		// to the newly subscribed connection after the subscription ack.
+		if core.IsCacheChannel(subData.Channel) {
+			if result.Cache != nil {
+				client.TrySend(core.MarshalEvent(
+					result.Cache.EventName,
+					subData.Channel,
+					result.Cache.WireData,
+					"",
+				))
+			} else {
+				client.TrySend(core.MarshalEvent(
+					"pusher:cache_miss",
+					subData.Channel,
+					json.RawMessage(`"{}"`),
+					"",
+				))
+			}
+		}
 	}
 
 	_, accepted := client.AppHub.TrySubscribeWithAck(client, subData.Channel, member, ack)
@@ -415,7 +604,7 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 
 func (s *Server) verifySubscriptionSignature(client *core.Client, subData PusherSubscribeData, appSecret, appKey string, isPresence bool) bool {
 	toSign := fmt.Sprintf("%s:%s", client.SocketID, subData.Channel)
-	if isPresence {
+	if isPresence && subData.ChannelData != "" {
 		toSign = fmt.Sprintf("%s:%s:%s", client.SocketID, subData.Channel, subData.ChannelData)
 	}
 	expectedSig := core.SignHMACSHA256Hex(appSecret, []byte(toSign))
@@ -497,13 +686,134 @@ func (s *Server) handleUnsubscribe(client *core.Client, event PusherEvent) {
 	}
 
 	if unsubData.Channel != "" {
-		if !core.IsValidChannelName(unsubData.Channel) {
+		if !core.IsValidChannelName(unsubData.Channel) && !core.IsValidServerToUserChannel(unsubData.Channel) {
 			s.sendError(client, 0, "Invalid channel name.")
 			return
 		}
 		client.AppHub.Unsubscribe(client, unsubData.Channel)
 
 	}
+}
+
+// handleSignin authenticates a connection as a user. The signature covers the
+// exact user_data string supplied by the application server, so it is verified
+// before the JSON is parsed.
+func (s *Server) handleSignin(client *core.Client, event PusherEvent, appKey string) {
+	appCfg := s.configManager.GetAppByKey(appKey)
+	if appCfg == nil {
+		s.sendError(client, errorCodeApplicationNotFound, "Application does not exist.")
+		return
+	}
+
+	var signin PusherSigninData
+	if err := decodeEventData(event.Data, &signin); err != nil {
+		s.sendError(client, errorCodeUnauthorized, "Invalid signin data.")
+		return
+	}
+	if signin.Auth == "" || signin.UserData == "" {
+		s.sendError(client, errorCodeUnauthorized, "Missing authentication data.")
+		return
+	}
+
+	toSign := fmt.Sprintf("%s::user::%s", client.SocketID, signin.UserData)
+	expectedSig := core.SignHMACSHA256Hex(appCfg.AppSecret, []byte(toSign))
+	authParts := strings.SplitN(signin.Auth, ":", 2)
+	if len(authParts) != 2 || authParts[0] != appCfg.AppKey || !hmac.Equal([]byte(authParts[1]), []byte(expectedSig)) {
+		s.sendError(client, errorCodeUnauthorized, "Invalid signature.")
+		return
+	}
+
+	var data SigninUserData
+	if err := json.Unmarshal([]byte(signin.UserData), &data); err != nil {
+		s.sendError(client, errorCodeUnauthorized, "Invalid user_data.")
+		return
+	}
+	userID, err := parseUserID(data.ID)
+	if err != nil || !core.IsValidUserID(userID) {
+		s.sendError(client, errorCodeUnauthorized, "Invalid user id.")
+		return
+	}
+
+	watchlist, truncated := normalizeWatchlist(data.Watchlist)
+	status, ok := client.AppHub.SignIn(client, userID, json.RawMessage(signin.UserData), watchlist)
+	if !ok {
+		s.sendError(client, errorCodeUnauthorized, "Connection is already associated with a different user.")
+		return
+	}
+
+	client.TrySend(core.MarshalEvent(
+		"pusher:signin_success",
+		"",
+		core.EncodeDataString(map[string]string{"user_data": signin.UserData}),
+		"",
+	))
+
+	s.sendWatchlistStatus(client, status)
+	if truncated {
+		s.sendError(client, errorCodeWatchlistLimit, "Watchlist limit exceeded. Only the first 100 user IDs are accepted.")
+	}
+}
+
+// normalizeWatchlist parses and validates watchlist entries, dropping
+// duplicates and invalid IDs. It reports whether the supplied list exceeded
+// the official 100-entry limit.
+func normalizeWatchlist(raw []json.RawMessage) ([]string, bool) {
+	watchlist := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+
+	for _, entry := range raw {
+		id, err := parseUserID(entry)
+		if err != nil || !core.IsValidUserID(id) {
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		watchlist = append(watchlist, id)
+	}
+
+	truncated := len(raw) > core.MaxWatchlistSize
+	if len(watchlist) > core.MaxWatchlistSize {
+		watchlist = watchlist[:core.MaxWatchlistSize]
+	}
+	return watchlist, truncated
+}
+
+// sendWatchlistStatus sends the initial online/offline snapshot for a newly
+// signed-in user's watchlist.
+func (s *Server) sendWatchlistStatus(client *core.Client, status core.WatchlistStatus) {
+	events := make([]map[string]any, 0, 2)
+	if len(status.Online) > 0 {
+		events = append(events, map[string]any{
+			"name":     "online",
+			"user_ids": status.Online,
+		})
+	}
+	if len(status.Offline) > 0 {
+		events = append(events, map[string]any{
+			"name":     "offline",
+			"user_ids": status.Offline,
+		})
+	}
+	if len(events) == 0 {
+		return
+	}
+
+	client.TrySend(core.MarshalEvent(
+		"pusher_internal:watchlist_events",
+		"",
+		core.EncodeDataString(map[string]any{"events": events}),
+		"",
+	))
+}
+
+func webhookDataString(raw json.RawMessage) string {
+	var value string
+	if err := json.Unmarshal(raw, &value); err == nil {
+		return value
+	}
+	return string(raw)
 }
 
 func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
@@ -534,6 +844,10 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 	if !core.IsValidChannelName(channelName) {
 		return
 	}
+	if strings.HasPrefix(channelName, "private-encrypted-") {
+		s.sendError(client, errorCodeUnauthorized, "Client events are not supported on encrypted channels.")
+		return
+	}
 
 	isPrivate := strings.HasPrefix(channelName, "private-")
 	isPresence := strings.HasPrefix(channelName, "presence-")
@@ -548,8 +862,25 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 			if isPresence && member != nil {
 				userID = member.UserID
 			}
-			payload := core.MarshalEvent(event.Event, channelName, event.Data, userID)
+			dataStr := webhookDataString(event.Data)
+			wireData := event.Data
+			if len(event.Data) > 0 {
+				if encoded, err := json.Marshal(dataStr); err == nil {
+					wireData = encoded
+				}
+			}
+			payload := core.MarshalEvent(event.Event, channelName, wireData, userID)
 			client.AppHub.BroadcastToChannel(channelName, payload, client.SocketID)
+			client.AppHub.DispatchWebhook([]core.WebhookEvent{
+				{
+					Name:     "client_event",
+					Channel:  channelName,
+					Event:    event.Event,
+					Data:     dataStr,
+					SocketID: client.SocketID,
+					UserID:   userID,
+				},
+			})
 		}
 	}
 }
@@ -573,6 +904,8 @@ func (s *Server) handleMessage(client *core.Client, message []byte, appKey strin
 		s.handleSubscribe(client, event, appKey)
 	case "pusher:unsubscribe":
 		s.handleUnsubscribe(client, event)
+	case "pusher:signin":
+		s.handleSignin(client, event, appKey)
 	default:
 		s.handleClientEvent(client, event)
 	}

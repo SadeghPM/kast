@@ -35,9 +35,10 @@ function signChannelAuth({
   key = 'compat-key',
   secret = 'compat-secret',
 }) {
-  const toSign = channel.startsWith('presence-')
-    ? `${socketId}:${channel}:${channelData ?? ''}`
-    : `${socketId}:${channel}`;
+  const toSign =
+    channel.startsWith('presence-') && channelData
+      ? `${socketId}:${channel}:${channelData}`
+      : `${socketId}:${channel}`;
 
   return `${key}:${hmac(secret, toSign)}`;
 }

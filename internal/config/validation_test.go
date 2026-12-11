@@ -83,6 +83,10 @@ func TestNewManagerRejectsUnsafeConfig(t *testing.T) {
 			name: "invalid trusted proxy",
 			data: "trusted_proxies: [\"not-an-ip\"]\napps: []\n",
 		},
+		{
+			name: "negative max connections",
+			data: "apps:\n  - app_id: good-app\n    app_key: k\n    app_secret: s\n    max_connections: -1\n",
+		},
 	}
 
 	for _, tc := range tests {
@@ -148,7 +152,7 @@ func TestManagerRejectsUnsafeWebhooks(t *testing.T) {
 	manager = NewManagerFromConfig(&Config{
 		Apps: []AppConfig{{AppID: "good-app", AppKey: "k", AppSecret: "s"}},
 	})
-	err = manager.UpdateApp("good-app", nil, []string{"http://localhost/hook"})
+	err = manager.UpdateApp("good-app", AppUpdate{Webhooks: []string{"http://localhost/hook"}})
 	if !errors.Is(err, ErrAppInvalid) {
 		t.Errorf("Expected UpdateApp to reject an unsafe webhook, got %v", err)
 	}

@@ -1025,6 +1025,27 @@
     gap: 16px;
 }
 
+.field > .checkbox-field {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 550;
+    letter-spacing: normal;
+    text-transform: none;
+    cursor: pointer;
+}
+
+.checkbox-field input {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
 .config-form .alert {
     margin: 0;
 }
