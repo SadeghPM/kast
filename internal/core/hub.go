@@ -772,10 +772,10 @@ func (h *AppHub) cleanupExpiredCacheLocked(now time.Time) {
 
 // GlobalHub manages all AppHubs across the server.
 type GlobalHub struct {
-	mu         sync.RWMutex
-	appHubs    map[string]*AppHub // map AppID to AppHub
-	dispatcher WebhookDispatcher
-	Debugger   DebugNotifier
+	mu          sync.RWMutex
+	appHubs     map[string]*AppHub // map AppID to AppHub
+	dispatcher  WebhookDispatcher
+	Debugger    DebugNotifier
 	appSettings func(appID string) (subscriptionCount bool, maxConnections int)
 }
 
