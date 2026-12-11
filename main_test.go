@@ -80,7 +80,7 @@ func TestReconcileAppHubsDisconnectsRemovedAndRotatedApps(t *testing.T) {
 
 	reconcileAppHubs(global, previous, current)
 
-	t.Logf("post-reconcile map: kept=%v rotated=%v removed=%v", global.HasAppHub("kept"), global.HasAppHub("rotated"), global.HasAppHub("removed"))
+	t.Logf("post-reconcile map: kept=%v rotated=%v removed=%v", global.GetAppHub("kept") != nil, global.GetAppHub("rotated") != nil, global.GetAppHub("removed") != nil)
 	if got := global.GetOrCreateAppHub("kept"); got != kept {
 		t.Error("Expected the hub of an unchanged app to survive the reload")
 	}

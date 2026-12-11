@@ -1,32 +1,33 @@
 <h1 align="center">Kast</h1>
 
 <p align="center">
-  A lightweight, high-performance, in-memory, multi-tenant Pusher server alternative written in Go. Designed to be fully compatible with Laravel's broadcasting system using the standard Pusher Protocol v7.
+  A self-hosted implementation of Pusher Channels Protocol v7, written in Go.
 </p>
 
 <p align="center">
-  <a href="https://github.com/SadeghPM/kast/actions"><img src="https://img.shields.io/github/actions/workflow/status/SadeghPM/kast/release.yml?branch=main&style=flat-square&color=FF2D20" alt="Build Status"></a>
+  <a href="https://github.com/SadeghPM/kast/actions"><img src="https://img.shields.io/github/actions/workflow/status/SadeghPM/kast/compat.yml?branch=main&style=flat-square&color=FF2D20" alt="Build Status"></a>
   <a href="https://github.com/SadeghPM/kast/releases"><img src="https://img.shields.io/github/v/release/SadeghPM/kast?style=flat-square&color=FF2D20" alt="Latest Release"></a>
   <a href="https://golang.org"><img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go Version"></a>
-  <a href="https://github.com/SadeghPM/kast/blob/main/LICENSE"><img src="https://img.shields.io/github/license/SadeghPM/kast?style=flat-square&color=FF2D20" alt="License"></a>
 </p>
 
 ---
 
-## About Kast
+Kast delivers real-time events over WebSockets and exposes a signed HTTP API for publishing events and querying channel state. One instance can host multiple apps with separate credentials, channels, and connections. Connection, subscription, and cache state live in memory.
 
-Kast is a self-hosted, drop-in replacement for Pusher or Laravel Reverb. It handles real-time broadcasting for Laravel applications with zero external dependencies and very low resource usage.
+## Protocol support
 
-By using Go's lightweight concurrency model, this server can handle thousands of concurrent WebSocket connections efficiently, making it ideal for both small projects and high-traffic production applications.
+| Area | Supported behavior |
+| :--- | :--- |
+| WebSockets | Protocol v7 connections, heartbeats, and connection quotas |
+| Channels | Public, private, presence, and cache channels, plus opt-in subscription counts |
+| Events | Server publishing, batch publishing, socket exclusion, and client events on private and presence channels |
+| User authentication | Sign-in, watchlists, server-to-user messages, and user connection termination |
+| Signed HTTP API | Event publishing, channel information, and presence user queries |
+| Webhooks | Channel occupancy, presence membership, client events, subscription counts, and cache misses |
 
-## Key Features
+The [compatibility suite](compat/) exercises Kast using the official `pusher-js` and Node.js server SDKs.
 
-- **Pusher compatible**: Fully compatible with the Pusher Protocol (v7). Works with Laravel Echo out-of-the-box.
-- **Multi-Tenant**: Run multiple Laravel applications on a single server instance with isolated credentials.
-- **Admin Dashboard & Debug Console**: A built-in web interface to view active connections, debug channels, and send test events.
-- **Prometheus Metrics**: Built-in `/metrics` endpoint to monitor connections, channels, messages, and API errors.
-- **Secure**: Restrict connections per app using `allowed_origins` and optional `max_connections` quotas.
-- **Easy Configuration**: Simple setup via a single `config.yaml` file.
+Cache channels retain at most 1,024 payloads per app for up to 30 minutes. At capacity, a new entry evicts the oldest cached update. Webhook deliveries already in flight can finish after a credential or endpoint change. Queued work is skipped if its app generation or endpoint is no longer current.
 
 ---
 
@@ -40,9 +41,9 @@ To download, configure, and install Kast as a systemd service on Linux, run the 
 curl -sSL https://raw.githubusercontent.com/SadeghPM/kast/main/install.sh | sudo bash
 ```
 
-The script installs the latest Linux x86_64 or arm64 release, prompts you for configuration details (including the public Pusher URL), creates a `config.yaml` file under `/opt/kast/config.yaml`, and sets up a systemd service to run it. The downloaded archive is verified against the release's `checksums.txt` with SHA-256 before it is extracted. Only the Pusher port is opened in the firewall; the dashboard and metrics ports are left closed so they can be reached through an SSH tunnel or a reverse proxy. On other platforms, build from source with `go build .`.
+The script installs the latest Linux x86_64 or arm64 release, prompts for configuration, and installs the systemd service. Configuration lives at `/opt/kast/config/config.yaml`. The installer verifies the release archive, checks `/health` after restart, and restores the previous installation if startup fails. The dashboard and metrics listeners bind to loopback by default. On other platforms, build from source with `go build .`.
 
-To **update** an existing installation to the latest release while keeping your current `config.yaml`, re-run the installer (or pass `--update` to skip the overwrite prompt non-interactively):
+To **update** an existing installation to the latest release while keeping your current `config.yaml`, re-run the installer with `--update`. The installer copies an existing `/opt/kast/config.yaml` to the new config directory when needed.
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/SadeghPM/kast/main/install.sh | sudo bash -s -- --update
@@ -66,8 +67,8 @@ admin_token: "REPLACE_WITH_A_LONG_RANDOM_TOKEN"
 debug: false
 apps:
   - app_id: "your-app-id-1"
-    app_key: "your-app-key-1"
-    app_secret: "your-app-secret-1"
+    app_key: "REPLACE_WITH_A_RANDOM_APP_KEY"
+    app_secret: "REPLACE_WITH_A_RANDOM_APP_SECRET"
     allowed_origins: ["http://localhost:3000", "https://your-production-app.com"]
     # Optional: cap concurrent WebSocket connections for this app.
     # 0 or omitted means unlimited; excess connections close with code 4004.
@@ -81,7 +82,13 @@ apps:
 >
 > `admin_token` must be a long random value; known placeholder tokens are rejected on startup. Webhook URLs must be `http(s)` URLs without credentials and may not point at localhost or private/link-local addresses (SSRF protection). App IDs must be 2–64 character lowercase slugs; existing configs with other IDs must be renamed before upgrading.
 >
+> Replace each example credential with a randomly generated value. For example, run `openssl rand -hex 24` once for each credential.
+>
 > If the dashboard runs behind a reverse proxy, set `trusted_proxies` to the proxy's IPs/CIDRs so per-IP login rate limiting sees the real client address. Leave it empty when clients connect directly.
+>
+> Changes to listener ports require a server restart. Use `-dashboard-bind` and `-metrics-bind` to change the loopback bind addresses.
+>
+> The dashboard edits app mappings in an explicit YAML `apps` sequence. Edit aliased or inherited app definitions in the config file.
 
 4. Run the server binary:
 
@@ -95,12 +102,12 @@ apps:
 docker pull ghcr.io/sadeghpm/kast:latest
 ```
 
-Create a `config.yaml` (see the example above), then run:
+Create `config/config.yaml` (see the example above), then run:
 
 ```bash
 docker run -d \
-  -p 6001:6001 -p 5174:5174 -p 9601:9601 \
-  -v ./config.yaml:/app/config.yaml \
+  -p 6001:6001 -p 127.0.0.1:5174:5174 -p 127.0.0.1:9601:9601 \
+  -v ./config:/app/config \
   ghcr.io/sadeghpm/kast:latest
 ```
 
@@ -110,7 +117,13 @@ Or use the included `docker-compose.yml`:
 docker compose up -d
 ```
 
-The image reads `/app/config.yaml`. Keep the mounted file writable: the dashboard creates, updates and deletes apps by rewriting it. The server falls back to an in-place write when Docker's single-file bind mount rejects an atomic rename.
+The image reads `/app/config/config.yaml`. Mount the config directory with write access so the dashboard can save updates by atomic file replacement. If you previously mounted a single file, copy that file into `config/config.yaml` before restarting with the new mount.
+
+## Connect clients and publishers
+
+Point your Pusher client SDK at your Kast host and port and supply the app's `app_key`. The client connects to `/app/<app_key>?protocol=7` over WebSocket. Configure your application's authorization endpoint for private and presence subscriptions, and its user authentication endpoint if you use sign-in.
+
+Point your server SDK at the same host and port and configure `app_id`, `app_key`, and `app_secret`. Publish through `POST /apps/<app_id>/events` or `POST /apps/<app_id>/batch_events`. Keep `app_secret` on your application server, where it signs requests and authorization responses.
 
 ---
 
@@ -118,11 +131,11 @@ The image reads `/app/config.yaml`. Keep the mounted file writable: the dashboar
 
 The dashboard port serves the admin control room at `http://localhost:5174/` (and `/admin`).
 
-- **Authentication**: Secured using the `admin_token` configured in `config.yaml`. The token is stored in the browser after sign-in and sent only in an `Authorization: Bearer` header — it is never accepted via `?token=`. Repeated failures from one IP are rate-limited, including Bearer-authenticated `/ws` attempts. The debug console uses short-lived, single-use tickets so the token never appears in URLs or access logs. If the dashboard is behind a reverse proxy, configure `trusted_proxies` so rate limiting uses the forwarded client IP.
+- **Authentication**: Sign in with the `admin_token` from `config.yaml`. The dashboard keeps it in memory for the current page and sends it in an `Authorization: Bearer` header. The debug console uses short-lived, single-use tickets. Repeated bearer failures are rate-limited. Set `trusted_proxies` when a reverse proxy provides the client IP.
 
 With the control room, you can:
 - Create, switch and delete tenants without restarting the server.
-- Track active channels and client connections, with pause/resume and filtering for the live event stream.
+- Inspect connection, subscription, and publish activity, with pause, resume, and filtering for the live event stream.
 - Trigger test events to verify connection state.
 - Copy app credentials — including the public **Pusher URL** from `host` — and edit allowed origins and webhook URLs.
 - Toggle between dark and light themes.
@@ -135,7 +148,7 @@ The server exports Prometheus metrics on port `9601` by default (at the `/metric
 
 ### Health check
 
-The main server exposes an unauthenticated `GET /health` endpoint on its own port (default `6001`). It returns `200` with a JSON body while the process is up, so it can be used by load balancers, uptime monitors, and the systemd service:
+The main server exposes an unauthenticated `GET /health` endpoint on its own port (default `6001`). It returns `200` with a JSON body. The installer uses it to verify that the service is running after restart.
 
 ```json
 {"status":"ok","apps_count":2}
@@ -149,10 +162,11 @@ The following metrics are exported:
 | :--- | :--- | :--- |
 | `pusher_active_connections` | Gauge | Current number of active WebSocket connections per app. |
 | `pusher_channels_active` | Gauge | Current number of active channels per app. |
-| `pusher_messages_published_total` | Counter | Total number of messages published per app. |
+| `pusher_messages_published_total` | Counter | Accepted application events per app, counted once per destination channel. |
+| `pusher_messages_enqueued_total` | Counter | Channel event frames queued for individual WebSocket clients. |
 | `pusher_rest_api_events_total` | Counter | Total number of events published via the REST API per app. |
 | `pusher_websocket_errors_total` | Counter | Total number of WebSocket errors per app (broken down by read/write/ping). |
-| `pusher_messages_dropped_total` | Counter | Messages dropped because a client's send buffer was full (per app; the slow client is disconnected). |
+| `pusher_messages_dropped_total` | Counter | Client disconnections caused by full outbound buffers, per app. |
 
 ---
 
@@ -162,4 +176,4 @@ Thank you for considering contributing to Kast! You can contribute by opening is
 
 ## License
 
-Kast is open-source software licensed under the [MIT license](LICENSE).
+Kast is licensed under the [GNU General Public License, version 3](LICENSE) (GPL-3.0-only).

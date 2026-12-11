@@ -1276,13 +1276,13 @@ func TestClientEventRateLimit(t *testing.T) {
 	appHub := hub.GetOrCreateAppHub("test-app")
 	client := core.NewClient(appHub, nil, "1.1")
 	appHub.RegisterClient(client)
-	appHub.Subscribe(client, "private-limited", nil)
+	appHub.TrySubscribeWithAck(client, "private-limited", nil, nil)
 
 	// The sender is excluded from its own broadcast, so use a second client
 	// to observe which events actually made it through.
 	receiver := core.NewClient(appHub, nil, "1.2")
 	appHub.RegisterClient(receiver)
-	appHub.Subscribe(receiver, "private-limited", nil)
+	appHub.TrySubscribeWithAck(receiver, "private-limited", nil, nil)
 
 	event := PusherEvent{
 		Event:   "client-typing",

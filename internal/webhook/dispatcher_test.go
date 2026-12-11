@@ -104,7 +104,7 @@ func TestDispatcherOrderedDeliveryAndSignature(t *testing.T) {
 	for _, ch := range []string{"ch-1", "ch-2", "ch-3"} {
 		d.Dispatch("app1", []core.WebhookEvent{{Name: "channel_occupied", Channel: ch}})
 	}
-	d.Wait()
+	d.inFlight.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -146,7 +146,7 @@ func TestDispatcherRetriesOnServerErrorAndSkipsRetryOnClientError(t *testing.T) 
 	d.retryBaseDelay = time.Millisecond
 
 	d.Dispatch("app1", []core.WebhookEvent{{Name: "channel_occupied", Channel: "ch-retry"}})
-	d.Wait()
+	d.inFlight.Wait()
 
 	if got := attempts.Load(); got != 3 {
 		t.Fatalf("Expected 3 attempts on 500 responses, got %d", got)
@@ -172,7 +172,7 @@ func TestDispatcherRetriesOnServerErrorAndSkipsRetryOnClientError(t *testing.T) 
 	d2.retryBaseDelay = time.Millisecond
 
 	d2.Dispatch("app2", []core.WebhookEvent{{Name: "channel_occupied", Channel: "ch-400"}})
-	d2.Wait()
+	d2.inFlight.Wait()
 
 	if got := clientErrAttempts.Load(); got != 1 {
 		t.Fatalf("Expected 1 attempt on 400 response, got %d", got)

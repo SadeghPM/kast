@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -801,5 +802,89 @@ func TestManager_ReloadWithHook(t *testing.T) {
 	}
 	if manager.GetAppByID("app2") == nil {
 		t.Fatal("Expected previous config to remain intact on failed reload")
+	}
+}
+
+func TestAppGenerationSurvivesSettingsEditsAndEndsOnDeletion(t *testing.T) {
+	manager := NewManagerFromConfig(&Config{Apps: []AppConfig{{
+		AppID: "app1", AppKey: "key1", AppSecret: "secret1",
+	}}})
+	original := manager.GetAppByID("app1")
+	if err := manager.UpdateApp("app1", AppUpdate{MaxConnections: 2}); err != nil {
+		t.Fatal(err)
+	}
+	release, ok := manager.AcquireApp(original)
+	if !ok {
+		t.Fatal("a settings change retired the app generation")
+	}
+	release()
+
+	if err := manager.DeleteApp("app1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddApp(AppConfig{AppID: "app1", AppKey: "key1", AppSecret: "secret1"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-original.Done():
+	default:
+		t.Fatal("deleted app generation remained active")
+	}
+	if release, ok := manager.AcquireApp(original); ok {
+		release()
+		t.Fatal("recreated app inherited the old generation")
+	}
+}
+
+func TestDashboardConfigWritesPreserveOperatorFields(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	initial := []byte("# deployment settings\nfuture_setting: keep\napps:\n  - app_id: app1\n    app_key: key1\n    app_secret: secret1\n    future_app_setting: keep\n")
+	if err := os.WriteFile(file, initial, 0600); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.UpdateApp("app1", AppUpdate{MaxConnections: 8}); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"# deployment settings", "future_setting: keep", "future_app_setting: keep", "max_connections: 8"} {
+		if !strings.Contains(string(saved), want) {
+			t.Errorf("saved config is missing %q", want)
+		}
+	}
+}
+
+func TestDeleteDoesNotRetireAppWhenConfigHasChangedOnDisk(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	initial := "apps:\n  - app_id: app1\n    app_key: key1\n    app_secret: secret1\n"
+	if err := os.WriteFile(file, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := initial + "debug: true\n"
+	if err := os.WriteFile(file, []byte(edited), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = manager.DeleteAppWithHook("app1", func(_, _ []AppConfig) {
+		t.Error("teardown hook ran even though the mutation could not be saved")
+	})
+	if !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("delete error = %v, want config conflict", err)
+	}
+	if manager.GetAppByID("app1") == nil {
+		t.Fatal("the app was removed from memory")
+	}
+	onDisk, err := os.ReadFile(file)
+	if err != nil || string(onDisk) != edited {
+		t.Fatalf("external edit was not preserved: %v", err)
 	}
 }

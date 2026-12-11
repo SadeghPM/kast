@@ -59,7 +59,9 @@ func signTestRequest(t *testing.T, app *config.AppConfig, path, body string, tim
 
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		parts = append(parts, key+"="+params.Get(key))
+		for _, value := range params[key] {
+			parts = append(parts, key+"="+value)
+		}
 	}
 
 	stringToSign := fmt.Sprintf("%s\n%s\n%s", http.MethodPost, path, strings.Join(parts, "&"))
@@ -77,6 +79,28 @@ func signTestRequest(t *testing.T, app *config.AppConfig, path, body string, tim
 	}
 
 	return request
+}
+
+func TestQueryEventWithRepeatedChannels(t *testing.T) {
+	api, hub := newAPITestEnv(t)
+	defer hub.Close()
+	first := addSubscriber(t, hub, "1.1", "first-channel", nil)
+	second := addSubscriber(t, hub, "2.2", "second-channel", nil)
+
+	app := &config.AppConfig{AppID: testAppID, AppKey: testAppKey, AppSecret: testAppSecret}
+	request := signTestRequest(t, app, "/apps/app-1/events", "", time.Now(), url.Values{
+		"name":       {"update"},
+		"data":       {"{}"},
+		"channels[]": {"first-channel", "second-channel"},
+	})
+	response := httptest.NewRecorder()
+	api.HandleEvents(response, request, testAppID)
+	if response.Code != http.StatusOK {
+		t.Fatalf("query publish returned %d: %s", response.Code, response.Body.String())
+	}
+	if len(first.Send) != 1 || len(second.Send) != 1 {
+		t.Fatalf("each subscriber should receive one message, got %d and %d", len(first.Send), len(second.Send))
+	}
 }
 
 func TestAuthenticateRequestRejectsTimestampOutsideWindow(t *testing.T) {
@@ -178,16 +202,17 @@ func TestHandleEventsRejectsOversizedData(t *testing.T) {
 		dataLength int
 		wantStatus int
 	}{
-		{"at limit", maxEventDataLength, http.StatusOK},
-		{"over limit", maxEventDataLength + 1, http.StatusRequestEntityTooLarge},
+		{"at limit", core.MaxEventDataBytes, http.StatusOK},
+		{"over limit", core.MaxEventDataBytes + 1, http.StatusRequestEntityTooLarge},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			eventData := strings.Repeat("x", tc.dataLength)
 			body, err := json.Marshal(TriggerPayload{
 				Name:    "evt",
 				Channel: "ch",
-				Data:    strings.Repeat("x", tc.dataLength),
+				Data:    &eventData,
 			})
 			if err != nil {
 				t.Fatalf("failed to marshal payload: %v", err)

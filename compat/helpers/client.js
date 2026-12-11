@@ -5,10 +5,6 @@ const WebSocket = require('ws');
 
 const { hmac, signChannelAuth } = require('./rest');
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function createClient({
   port,
   backend,
@@ -498,7 +494,6 @@ module.exports = {
   RawClient,
   connectRaw,
   createClient,
-  delay,
   disconnect,
   expectNoEvent,
   openRawWithQuery,

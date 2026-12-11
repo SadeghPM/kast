@@ -120,24 +120,6 @@
     padding: 24px clamp(20px, 4vw, 40px);
 }
 
-.auth-back {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    color: var(--text-2);
-    font-size: 12.5px;
-    transition: color var(--fast);
-}
-
-.auth-back svg {
-    width: 15px;
-    height: 15px;
-}
-
-.auth-back:hover {
-    color: var(--text);
-}
-
 .auth-main {
     position: relative;
     z-index: 2;
@@ -413,11 +395,6 @@
     font-family: var(--font-mono);
     font-size: 9.5px;
     line-height: 1.4;
-}
-
-.sidebar-site-link {
-    justify-content: flex-start;
-    padding-left: 10px;
 }
 
 /* ============================================================
@@ -1420,10 +1397,6 @@
         padding: 18px;
     }
 
-    .auth-back {
-        font-size: 11.5px;
-    }
-
     .auth-main {
         padding: 16px 16px 40px;
     }
@@ -1471,10 +1444,6 @@
 }
 
 @media (max-width: 440px) {
-    .brand-badge {
-        display: none;
-    }
-
     .status-pill {
         padding: 0 7px;
     }
@@ -1656,16 +1625,6 @@ html[data-theme="dark"] .admin-body {
     font-size: 17px;
     font-weight: 700;
     letter-spacing: -0.035em;
-}
-
-.app-header .brand-badge {
-    margin-left: 0;
-    padding: 2px 6px;
-    border-color: var(--border);
-    color: var(--text-3);
-    font-size: 8.5px;
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
 }
 
 /* ---------- Breadcrumb app switcher ---------- */
@@ -1850,10 +1809,6 @@ html[data-theme="dark"] .admin-body {
 .server-status {
     border-radius: 8px;
     background: var(--panel-2);
-}
-
-.sidebar-site-link {
-    color: var(--text-3);
 }
 
 /* ---------- Workspace ---------- */
@@ -2097,13 +2052,6 @@ html[data-theme="dark"] .auth-bg::before {
     letter-spacing: -0.035em;
 }
 
-.auth-top .brand-badge {
-    padding: 2px 6px;
-    font-size: 8.5px;
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
-}
-
 .auth-card {
     width: min(420px, 100%);
     padding: 34px;
@@ -2170,10 +2118,6 @@ html[data-theme="light"] .modal {
 
     .header-menu {
         display: grid;
-    }
-
-    .app-header .brand-badge {
-        display: none;
     }
 
     .sidebar {
@@ -2317,10 +2261,6 @@ html[data-theme="light"] .modal {
 
     .view-title {
         font-size: 18px;
-    }
-
-    .auth-top .brand-badge {
-        display: none;
     }
 
     .auth-card {

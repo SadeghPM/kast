@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,8 +12,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -27,10 +28,13 @@ var (
 	// ErrAppExists indicates an app_id or app_key collision.
 	ErrAppExists = errors.New("app already exists")
 	// ErrAppNotFound indicates no app with the requested ID.
-	ErrAppNotFound = errors.New("app not found")
+	ErrAppNotFound   = errors.New("app not found")
+	ErrConfigChanged = errors.New("config file changed on disk; reload before saving")
+	ErrAppChanged    = errors.New("app settings changed; reload before saving")
 )
 
 var slugRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$`)
+var appKeyRegex = regexp.MustCompile(`^[A-Za-z0-9_.~-]+$`)
 
 func IsValidSlug(s string) bool {
 	if len(s) < 2 || len(s) > 64 {
@@ -83,6 +87,7 @@ func normalizeHost(raw, port string) (string, error) {
 }
 
 type AppConfig struct {
+	done           chan struct{}
 	AppID          string   `yaml:"app_id"`
 	AppKey         string   `yaml:"app_key"`
 	AppSecret      string   `yaml:"app_secret"`
@@ -100,10 +105,17 @@ type AppConfig struct {
 
 // AppUpdate carries the mutable settings of an app.
 type AppUpdate struct {
+	ExpectedRevision  string
 	AllowedOrigins    []string
 	Webhooks          []string
 	SubscriptionCount bool
 	MaxConnections    int
+}
+
+// Revision identifies the app settings used as the basis for an edit.
+func (a AppConfig) Revision() string {
+	data, _ := json.Marshal(a)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 type Config struct {
@@ -124,7 +136,15 @@ type Config struct {
 	// trustedProxyNets is the compiled form of TrustedProxies. It is populated
 	// when the config is loaded or validated and is never serialized.
 	trustedProxyNets []*net.IPNet
+	adminTokenDone   chan struct{}
+	defaultHost      bool
 }
+
+// Done closes when an app is deleted or its credentials are rotated.
+func (a *AppConfig) Done() <-chan struct{} { return a.done }
+
+// AdminTokenDone closes when this configuration's admin token is replaced.
+func (c *Config) AdminTokenDone() <-chan struct{} { return c.adminTokenDone }
 
 // IsTrustedProxy reports whether ip belongs to a configured trusted proxy.
 func (c *Config) IsTrustedProxy(ip net.IP) bool {
@@ -140,14 +160,14 @@ func (c *Config) IsTrustedProxy(ip net.IP) bool {
 }
 
 type Manager struct {
-	writeMu         sync.Mutex
-	mu              sync.RWMutex
-	filename        string
-	config          *Config
-	appsByID        map[string]*AppConfig
-	appsByKey       map[string]*AppConfig
-	lastWrittenHash [32]byte
-	hasWrittenHash  bool
+	writeMu   sync.Mutex
+	appUseMu  sync.RWMutex
+	mu        sync.RWMutex
+	filename  string
+	config    *Config
+	appsByID  map[string]*AppConfig
+	appsByKey map[string]*AppConfig
+	diskHash  [32]byte
 }
 
 func NewManager(filename string) (*Manager, error) {
@@ -163,6 +183,7 @@ func NewManagerFromConfig(cfg *Config) *Manager {
 		cfg = &Config{}
 	}
 	m := &Manager{config: cloneConfig(cfg)}
+	m.config.adminTokenDone = make(chan struct{})
 	if m.config.Port == "" {
 		m.config.Port = "6001"
 	}
@@ -246,6 +267,27 @@ func normalizeNonEmptyStrings(values []string) []string {
 // validateConfig rejects configurations that would make tenant lookups
 // ambiguous or let a connection authenticate against an empty key.
 func validateConfig(cfg *Config) error {
+	listeners := []struct {
+		name string
+		port *string
+	}{
+		{"port", &cfg.Port},
+		{"metrics_port", &cfg.MetricsPort},
+		{"dashboard_port", &cfg.DashboardPort},
+	}
+	usedPorts := make(map[int]string, len(listeners))
+	for _, listener := range listeners {
+		port, err := strconv.Atoi(*listener.port)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("%s must be an integer between 1 and 65535", listener.name)
+		}
+		if other, ok := usedPorts[port]; ok {
+			return fmt.Errorf("%s and %s both use port %d", other, listener.name, port)
+		}
+		usedPorts[port] = listener.name
+		*listener.port = strconv.Itoa(port)
+	}
+
 	// Trim credentials and URLs before validating so the stored values match
 	// exactly what was checked (the dashboard and HTTP client never see the
 	// surrounding whitespace).
@@ -274,6 +316,7 @@ func validateConfig(cfg *Config) error {
 
 	for i := range cfg.Apps {
 		app := &cfg.Apps[i]
+		app.AllowedOrigins = normalizeNonEmptyStrings(app.AllowedOrigins)
 		app.Webhooks = normalizeStrings(app.Webhooks)
 
 		if app.AppID == "" {
@@ -287,11 +330,11 @@ func validateConfig(cfg *Config) error {
 		if err := ValidateWebhookURLs(app.Webhooks); err != nil {
 			return fmt.Errorf("app %q: %w", app.AppID, err)
 		}
-		if strings.TrimSpace(app.AppKey) == "" {
-			return fmt.Errorf("app %q: app_key is required", app.AppID)
+		if !appKeyRegex.MatchString(app.AppKey) || isExampleCredential(app.AppKey) {
+			return fmt.Errorf("app %q: app_key must be a non-placeholder URL-safe key", app.AppID)
 		}
-		if strings.TrimSpace(app.AppSecret) == "" {
-			return fmt.Errorf("app %q: app_secret is required", app.AppID)
+		if strings.TrimSpace(app.AppSecret) == "" || isExampleCredential(app.AppSecret) {
+			return fmt.Errorf("app %q: app_secret must be a non-placeholder value", app.AppID)
 		}
 		if app.MaxConnections < 0 {
 			return fmt.Errorf("app %q: max_connections must not be negative", app.AppID)
@@ -309,13 +352,29 @@ func validateConfig(cfg *Config) error {
 	return nil
 }
 
+func isExampleCredential(value string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "replace_with_")
+}
+
 func (m *Manager) buildMaps() {
 	appsByID := make(map[string]*AppConfig)
 	appsByKey := make(map[string]*AppConfig)
 	if m.config != nil {
 		for i := range m.config.Apps {
-			appsByID[m.config.Apps[i].AppID] = &m.config.Apps[i]
-			appsByKey[m.config.Apps[i].AppKey] = &m.config.Apps[i]
+			app := &m.config.Apps[i]
+			previous := m.appsByID[app.AppID]
+			if previous != nil && previous.AppKey == app.AppKey && previous.AppSecret == app.AppSecret {
+				app.done = previous.done
+			} else {
+				app.done = make(chan struct{})
+			}
+			appsByID[app.AppID] = app
+			appsByKey[app.AppKey] = app
+		}
+	}
+	for id, previous := range m.appsByID {
+		if next := appsByID[id]; next == nil || next.done != previous.done {
+			close(previous.done)
 		}
 	}
 	m.appsByID = appsByID
@@ -342,10 +401,14 @@ func (m *Manager) loadConfigBytes(data []byte) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid host in config file %q: %w", m.filename, err)
 	}
+	cfg.defaultHost = strings.TrimSpace(cfg.Host) == ""
 	cfg.Host = host
 
 	if err := validateConfig(&cfg); err != nil {
 		return nil, fmt.Errorf("invalid config file %q: %w", m.filename, err)
+	}
+	if cfg.defaultHost {
+		cfg.Host = "http://localhost:" + cfg.Port
 	}
 
 	return &cfg, nil
@@ -368,35 +431,28 @@ func (m *Manager) ReloadWithHook(beforeApply func(previous, next []AppConfig)) e
 	if err != nil {
 		return fmt.Errorf("failed to read config file %q: %w", m.filename, err)
 	}
-	if m.hasWrittenHash && sha256.Sum256(data) == m.lastWrittenHash {
+	hash := sha256.Sum256(data)
+	if hash == m.diskHash {
 		return nil
 	}
-	m.hasWrittenHash = false
 
 	cfg, err := m.loadConfigBytes(data)
 	if err != nil {
 		return err
 	}
-
-	if beforeApply != nil {
-		m.mu.RLock()
-		var previous []AppConfig
-		if m.config != nil {
-			previous = cloneApps(m.config.Apps)
+	if current := m.config; current != nil &&
+		(cfg.Port != current.Port || cfg.MetricsPort != current.MetricsPort || cfg.DashboardPort != current.DashboardPort) {
+		slog.Warn("Listener port changes require a restart", "filename", m.filename)
+		cfg.Port = current.Port
+		cfg.MetricsPort = current.MetricsPort
+		cfg.DashboardPort = current.DashboardPort
+		if cfg.defaultHost {
+			cfg.Host = "http://localhost:" + cfg.Port
 		}
-		m.mu.RUnlock()
-		beforeApply(previous, cloneApps(cfg.Apps))
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.config != nil && reflect.DeepEqual(m.config, cfg) {
-		return nil
-	}
-
-	m.config = cfg
-	m.buildMaps()
+	m.applyConfig(cfg, beforeApply)
+	m.diskHash = hash
 
 	slog.Info("Configuration reloaded successfully", "filename", m.filename)
 	return nil
@@ -420,7 +476,19 @@ func (m *Manager) GetAppByKey(appKey string) *AppConfig {
 	return m.appsByKey[appKey]
 }
 
-func (m *Manager) mutateConfig(requireExisting bool, fn func(next *Config) error) error {
+// AcquireApp keeps the authenticated app generation active until release.
+// Callers should finish reading request bodies before acquiring it.
+func (m *Manager) AcquireApp(snapshot *AppConfig) (release func(), ok bool) {
+	m.appUseMu.RLock()
+	current := m.GetAppByID(snapshot.AppID)
+	if current == nil || current.done != snapshot.done {
+		m.appUseMu.RUnlock()
+		return nil, false
+	}
+	return m.appUseMu.RUnlock, true
+}
+
+func (m *Manager) mutateConfig(requireExisting bool, fn func(next *Config) error, beforeApply func(previous, next []AppConfig)) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 
@@ -439,7 +507,13 @@ func (m *Manager) mutateConfig(requireExisting bool, fn func(next *Config) error
 	if err := fn(next); err != nil {
 		return err
 	}
-	return m.commitConfig(next)
+	if m.filename != "" {
+		if err := m.saveConfigLocked(next); err != nil {
+			return fmt.Errorf("failed to save config: %w", err)
+		}
+	}
+	m.applyConfig(next, beforeApply)
+	return nil
 }
 
 func (m *Manager) AddApp(app AppConfig) error {
@@ -470,6 +544,12 @@ func (m *Manager) AddApp(app AppConfig) error {
 		}
 		app.AppSecret = secret
 	}
+	if !appKeyRegex.MatchString(app.AppKey) || isExampleCredential(app.AppKey) {
+		return fmt.Errorf("%w: app_key must be a non-placeholder URL-safe key", ErrAppInvalid)
+	}
+	if isExampleCredential(app.AppSecret) {
+		return fmt.Errorf("%w: app_secret must be a non-placeholder value", ErrAppInvalid)
+	}
 
 	app.Webhooks = normalizeStrings(app.Webhooks)
 
@@ -491,7 +571,7 @@ func (m *Manager) AddApp(app AppConfig) error {
 		app.Webhooks = cloneStrings(app.Webhooks)
 		next.Apps = append(next.Apps, app)
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		return err
 	}
@@ -518,6 +598,9 @@ func (m *Manager) UpdateApp(appID string, update AppUpdate) error {
 	err := m.mutateConfig(true, func(next *Config) error {
 		for i := range next.Apps {
 			if next.Apps[i].AppID == appID {
+				if update.ExpectedRevision != "" && next.Apps[i].Revision() != update.ExpectedRevision {
+					return ErrAppChanged
+				}
 				next.Apps[i].AllowedOrigins = cloneStrings(allowedOrigins)
 				next.Apps[i].Webhooks = cloneStrings(webhooks)
 				next.Apps[i].SubscriptionCount = update.SubscriptionCount
@@ -526,7 +609,7 @@ func (m *Manager) UpdateApp(appID string, update AppUpdate) error {
 			}
 		}
 		return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
-	})
+	}, nil)
 	if err != nil {
 		if errors.Is(err, ErrAppNotFound) {
 			return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
@@ -539,6 +622,12 @@ func (m *Manager) UpdateApp(appID string, update AppUpdate) error {
 }
 
 func (m *Manager) DeleteApp(appID string) error {
+	return m.DeleteAppWithHook(appID, nil)
+}
+
+// DeleteAppWithHook runs beforeApply after the deletion is saved and while
+// the app's old configuration is still available for disconnect webhooks.
+func (m *Manager) DeleteAppWithHook(appID string, beforeApply func(previous, next []AppConfig)) error {
 	if appID == "" {
 		return fmt.Errorf("%w: app_id is required", ErrAppInvalid)
 	}
@@ -558,7 +647,7 @@ func (m *Manager) DeleteApp(appID string) error {
 		}
 		next.Apps = kept
 		return nil
-	})
+	}, beforeApply)
 	if err != nil {
 		if errors.Is(err, ErrAppNotFound) {
 			return fmt.Errorf("%w: app with id %q not found", ErrAppNotFound, appID)
@@ -570,47 +659,59 @@ func (m *Manager) DeleteApp(appID string) error {
 	return nil
 }
 
-func (m *Manager) commitConfig(next *Config) error {
-	if m.filename != "" {
-		if err := m.saveConfigLocked(next); err != nil {
-			return fmt.Errorf("failed to save config: %w", err)
+// applyConfig runs with writeMu held. The app gate prevents requests from
+// crossing the transition while teardown still has access to the old config.
+func (m *Manager) applyConfig(next *Config, beforeApply func(previous, next []AppConfig)) {
+	m.appUseMu.Lock()
+	defer m.appUseMu.Unlock()
+
+	if beforeApply != nil {
+		var previous []AppConfig
+		if m.config != nil {
+			previous = cloneApps(m.config.Apps)
 		}
+		beforeApply(previous, cloneApps(next.Apps))
 	}
+
 	m.mu.Lock()
+	if m.config != nil && m.config.AdminToken == next.AdminToken {
+		next.adminTokenDone = m.config.adminTokenDone
+	} else {
+		if m.config != nil {
+			close(m.config.adminTokenDone)
+		}
+		next.adminTokenDone = make(chan struct{})
+	}
 	m.config = next
 	m.buildMaps()
 	m.mu.Unlock()
-	return nil
 }
 
 func (m *Manager) saveConfigLocked(cfg *Config) error {
-	data, err := yaml.Marshal(cfg)
+	current, err := os.ReadFile(m.filename)
+	if err != nil {
+		return fmt.Errorf("failed to read config file %q: %w", m.filename, err)
+	}
+	if sha256.Sum256(current) != m.diskHash {
+		return ErrConfigChanged
+	}
+	data, err := encodeApps(current, m.config.Apps, cfg.Apps)
 	if err != nil {
 		return fmt.Errorf("failed to marshal config: %w", err)
+	}
+	var persisted Config
+	if err := yaml.Unmarshal(data, &persisted); err != nil {
+		return fmt.Errorf("failed to verify updated config: %w", err)
 	}
 
 	dir := filepath.Dir(m.filename)
 	tmp, err := os.CreateTemp(dir, ".config-*.yaml")
 	if err != nil {
-		// A single-file Docker bind mount can make the directory read-only.
-		// Writing the mounted file in place still works and keeps dashboard
-		// app management usable.
-		if writeErr := writeConfigFile(m.filename, data); writeErr != nil {
-			return fmt.Errorf("failed to create temporary config file: %v (in-place write also failed: %w)", err, writeErr)
-		}
-		slog.Warn("Could not create a temporary config file; wrote config in place",
-			"filename", m.filename, "error", err)
-		m.lastWrittenHash = sha256.Sum256(data)
-		m.hasWrittenHash = true
-		return nil
+		return fmt.Errorf("failed to create temporary config file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("failed to set config permissions: %w", err)
-	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return fmt.Errorf("failed to write config file %q: %w", m.filename, err)
@@ -622,36 +723,16 @@ func (m *Manager) saveConfigLocked(cfg *Config) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("failed to close config file %q: %w", m.filename, err)
 	}
-	if err := os.Rename(tmpName, m.filename); err != nil {
-		// Renaming over a single-file bind mount fails with EBUSY, which
-		// breaks app create/update/delete in Docker. Fall back to rewriting
-		// the existing inode in place instead of failing the operation.
-		if writeErr := writeConfigFile(m.filename, data); writeErr != nil {
-			return fmt.Errorf("failed to replace config file %q: %v (in-place write also failed: %w)", m.filename, err, writeErr)
-		}
-		slog.Warn("Config file could not be replaced atomically; wrote it in place",
-			"filename", m.filename, "error", err)
-	}
-	m.lastWrittenHash = sha256.Sum256(data)
-	m.hasWrittenHash = true
-	return nil
-}
-
-// writeConfigFile writes data directly to filename, truncating it in place.
-// It is the fallback for filesystems where replacing the file with rename(2)
-// is not possible, such as a single-file Docker bind mount.
-func writeConfigFile(filename string, data []byte) error {
-	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	current, err = os.ReadFile(m.filename)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to check config file %q: %w", m.filename, err)
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
+	if sha256.Sum256(current) != m.diskHash {
+		return ErrConfigChanged
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if err := os.Rename(tmpName, m.filename); err != nil {
+		return fmt.Errorf("failed to replace config file %q: %w", m.filename, err)
 	}
-	return f.Close()
+	m.diskHash = sha256.Sum256(data)
+	return nil
 }

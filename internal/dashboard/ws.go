@@ -57,12 +57,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "app_id is required", http.StatusBadRequest)
 		return
 	}
-	if s.configManager.GetAppByID(appID) == nil {
+	app := s.configManager.GetAppByID(appID)
+	if app == nil {
 		http.Error(w, "App not found", http.StatusNotFound)
 		return
 	}
 
-	if writeAuthError(w, s.authorizeWebSocket(r)) {
+	cfg := s.configManager.GetConfig()
+	if writeAuthError(w, s.authorizeWebSocket(r, cfg)) {
 		return
 	}
 
@@ -97,9 +99,22 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
+		case <-app.Done():
+			return
+		case <-cfg.AdminTokenDone():
+			return
+		case <-r.Context().Done():
+			return
 		case event, ok := <-ch:
 			if !ok {
 				return
+			}
+			select {
+			case <-app.Done():
+				return
+			case <-cfg.AdminTokenDone():
+				return
+			default:
 			}
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(event); err != nil {

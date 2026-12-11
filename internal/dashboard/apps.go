@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -30,7 +31,7 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 
 func appErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, config.ErrAppExists):
+	case errors.Is(err, config.ErrAppExists), errors.Is(err, config.ErrConfigChanged), errors.Is(err, config.ErrAppChanged):
 		return http.StatusConflict
 	case errors.Is(err, config.ErrAppInvalid):
 		return http.StatusBadRequest
@@ -65,6 +66,7 @@ func appResponse(app config.AppConfig) map[string]any {
 		"webhooks":           app.Webhooks,
 		"subscription_count": app.SubscriptionCount,
 		"max_connections":    app.MaxConnections,
+		"revision":           app.Revision(),
 	}
 }
 
@@ -129,6 +131,7 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 }
 
 type UpdateAppRequest struct {
+	ExpectedRevision  string   `json:"expected_revision"`
 	AppID             string   `json:"app_id"`
 	AllowedOrigins    []string `json:"allowed_origins"`
 	Webhooks          []string `json:"webhooks"`
@@ -147,6 +150,7 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.configManager.UpdateApp(req.AppID, config.AppUpdate{
+		ExpectedRevision:  req.ExpectedRevision,
 		AllowedOrigins:    req.AllowedOrigins,
 		Webhooks:          req.Webhooks,
 		SubscriptionCount: req.SubscriptionCount,
@@ -177,23 +181,21 @@ func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.globalHub.RemoveAppHub(req.AppID)
-
-	if err := s.configManager.DeleteApp(req.AppID); err != nil {
+	if err := s.configManager.DeleteAppWithHook(req.AppID, func(_, _ []config.AppConfig) {
+		s.globalHub.RemoveAppHub(req.AppID)
+	}); err != nil {
 		http.Error(w, err.Error(), appErrorStatus(err))
 		return
 	}
-
-	s.globalHub.RemoveAppHub(req.AppID)
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "app_id": req.AppID})
 }
 
 type TriggerRequest struct {
-	AppID   string `json:"app_id"`
-	Channel string `json:"channel"`
-	Event   string `json:"event"`
-	Data    any    `json:"data"`
+	AppID   string          `json:"app_id"`
+	Channel string          `json:"channel"`
+	Event   string          `json:"event"`
+	Data    json.RawMessage `json:"data"`
 }
 
 func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
@@ -219,24 +221,28 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.configManager.GetAppByID(req.AppID) == nil {
+	app := s.configManager.GetAppByID(req.AppID)
+	if app == nil {
 		http.Error(w, "App not found", http.StatusNotFound)
 		return
 	}
 
 	var dataStr string
-	switch v := req.Data.(type) {
-	case nil:
-		dataStr = ""
-	case string:
-		dataStr = v
-	default:
-		b, err := json.Marshal(v)
-		if err != nil {
-			http.Error(w, "Invalid data", http.StatusBadRequest)
+	if len(req.Data) > 0 && !bytes.Equal(req.Data, []byte("null")) {
+		if req.Data[0] == '"' {
+			_ = json.Unmarshal(req.Data, &dataStr)
+		} else {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, req.Data); err != nil {
+				http.Error(w, "Invalid data", http.StatusBadRequest)
+				return
+			}
+			dataStr = compact.String()
+		}
+		if len(dataStr) > core.MaxEventDataBytes {
+			http.Error(w, "Event message over 10k", http.StatusRequestEntityTooLarge)
 			return
 		}
-		dataStr = string(b)
 	}
 
 	escapedData, err := json.Marshal(dataStr)
@@ -244,6 +250,12 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid data", http.StatusBadRequest)
 		return
 	}
+	release, ok := s.configManager.AcquireApp(app)
+	if !ok {
+		http.Error(w, "App configuration changed", http.StatusConflict)
+		return
+	}
+	defer release()
 	s.globalHub.GetOrCreateAppHub(req.AppID).PublishToChannel(req.Channel, req.Event, escapedData, dataStr, "")
 	s.globalHub.Debugger.Notify(req.AppID, "api_message", "", req.Channel, req.Event, dataStr)
 

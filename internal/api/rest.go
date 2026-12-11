@@ -29,10 +29,6 @@ const (
 	// requests, as specified by the Pusher HTTP API.
 	authTimestampWindow = 600 * time.Second
 
-	// maxEventDataLength is the maximum length of the event data string in
-	// bytes, matching the official Pusher HTTP API's 10 KB limit.
-	maxEventDataLength = 10000
-
 	// maxBatchEvents is the official limit for a batch_events request.
 	maxBatchEvents = 10
 )
@@ -53,7 +49,7 @@ func NewAPI(globalHub *core.GlobalHub, manager *config.Manager) *API {
 // libraries.
 type TriggerPayload struct {
 	Name     string   `json:"name"`
-	Data     string   `json:"data"`
+	Data     *string  `json:"data"`
 	Channels []string `json:"channels,omitempty"`
 	Channel  string   `json:"channel,omitempty"`
 	SocketID string   `json:"socket_id,omitempty"`
@@ -65,10 +61,11 @@ type BatchPayload struct {
 }
 
 func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string) {
-	appCfg, body, ok := a.prepareRequest(w, r, appID, http.MethodPost, true)
-	if !ok {
+	appCfg, body, release := a.prepareRequest(w, r, appID, http.MethodPost, true)
+	if release == nil {
 		return
 	}
+	defer release()
 
 	var payload TriggerPayload
 	if len(bytes.TrimSpace(body)) == 0 {
@@ -92,7 +89,11 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		return
 	}
 
-	if len(payload.Data) > maxEventDataLength {
+	if payload.Data == nil {
+		http.Error(w, "Event data is required", http.StatusBadRequest)
+		return
+	}
+	if len(*payload.Data) > core.MaxEventDataBytes {
 		http.Error(w, "Event message over 10k", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -115,13 +116,13 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 
 	appHub := a.globalHub.GetOrCreateAppHub(appID)
 	for _, channel := range channels {
-		appHub.PublishToChannel(channel, payload.Name, escapedData, payload.Data, payload.SocketID)
+		appHub.PublishToChannel(channel, payload.Name, escapedData, *payload.Data, payload.SocketID)
 	}
 
 	metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
 
 	for _, channel := range channels {
-		a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, payload.Data)
+		a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, *payload.Data)
 	}
 
 	slog.Debug("Broadcasted event via REST API",
@@ -133,7 +134,7 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 	if len(infoFields) > 0 {
 		response := make(map[string]map[string]any, len(channels))
 		for _, channel := range channels {
-			response[channel] = channelAttributes(appHub, channel, infoFields)
+			response[channel] = channelAttributes(appHub.ChannelInfo(channel), channel, infoFields)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"channels": response})
 		return
@@ -143,10 +144,11 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 }
 
 func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID string) {
-	appCfg, body, ok := a.prepareRequest(w, r, appID, http.MethodPost, true)
-	if !ok {
+	appCfg, body, release := a.prepareRequest(w, r, appID, http.MethodPost, true)
+	if release == nil {
 		return
 	}
+	defer release()
 
 	var payload BatchPayload
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -179,7 +181,11 @@ func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID st
 			http.Error(w, "Invalid channels", http.StatusBadRequest)
 			return
 		}
-		if len(event.Data) > maxEventDataLength {
+		if event.Data == nil {
+			http.Error(w, "Event data is required", http.StatusBadRequest)
+			return
+		}
+		if len(*event.Data) > core.MaxEventDataBytes {
 			http.Error(w, "Event message over 10k", http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -207,9 +213,9 @@ func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID st
 	appHub := a.globalHub.GetOrCreateAppHub(appID)
 	for i := range payload.Batch {
 		event := &payload.Batch[i]
-		appHub.PublishToChannel(event.Channel, event.Name, results[i].wireData, event.Data, event.SocketID)
+		appHub.PublishToChannel(event.Channel, event.Name, results[i].wireData, *event.Data, event.SocketID)
 		metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
-		a.globalHub.Debugger.Notify(appID, "api_message", event.SocketID, event.Channel, event.Name, event.Data)
+		a.globalHub.Debugger.Notify(appID, "api_message", event.SocketID, event.Channel, event.Name, *event.Data)
 	}
 
 	if !hasInfo {
@@ -219,16 +225,17 @@ func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID st
 
 	batch := make([]map[string]any, len(payload.Batch))
 	for i, event := range payload.Batch {
-		batch[i] = channelAttributes(appHub, event.Channel, results[i].fields)
+		batch[i] = channelAttributes(appHub.ChannelInfo(event.Channel), event.Channel, results[i].fields)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"batch": batch})
 }
 
 func (a *API) HandleChannels(w http.ResponseWriter, r *http.Request, appID string) {
-	_, _, ok := a.prepareRequest(w, r, appID, http.MethodGet, false)
-	if !ok {
+	_, _, release := a.prepareRequest(w, r, appID, http.MethodGet, false)
+	if release == nil {
 		return
 	}
+	defer release()
 
 	query := r.URL.Query()
 	prefix := query.Get("filter_by_prefix")
@@ -252,10 +259,10 @@ func (a *API) HandleChannels(w http.ResponseWriter, r *http.Request, appID strin
 
 	channels := make(map[string]map[string]any)
 	if hub := a.globalHub.GetAppHub(appID); hub != nil {
-		for _, name := range hub.ChannelNames(prefix) {
+		for name, userCount := range hub.OccupiedChannels(prefix) {
 			attrs := make(map[string]any)
 			if len(fields) > 0 {
-				attrs["user_count"] = hub.ChannelInfo(name).UserCount
+				attrs["user_count"] = userCount
 			}
 			channels[name] = attrs
 		}
@@ -265,10 +272,11 @@ func (a *API) HandleChannels(w http.ResponseWriter, r *http.Request, appID strin
 }
 
 func (a *API) HandleChannel(w http.ResponseWriter, r *http.Request, appID, channel string) {
-	appCfg, _, ok := a.prepareRequest(w, r, appID, http.MethodGet, false)
-	if !ok {
+	appCfg, _, release := a.prepareRequest(w, r, appID, http.MethodGet, false)
+	if release == nil {
 		return
 	}
+	defer release()
 	if !core.IsValidPublishChannelName(channel) {
 		http.Error(w, "Invalid channel name", http.StatusBadRequest)
 		return
@@ -311,17 +319,18 @@ func (a *API) HandleChannel(w http.ResponseWriter, r *http.Request, appID, chann
 		info = hub.ChannelInfo(channel)
 	}
 
-	response := channelAttributes(hub, channel, fields)
+	response := channelAttributes(info, channel, fields)
 	response["occupied"] = info.Occupied
 
 	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *API) HandleChannelUsers(w http.ResponseWriter, r *http.Request, appID, channel string) {
-	_, _, ok := a.prepareRequest(w, r, appID, http.MethodGet, false)
-	if !ok {
+	_, _, release := a.prepareRequest(w, r, appID, http.MethodGet, false)
+	if release == nil {
 		return
 	}
+	defer release()
 	if !core.IsValidChannelName(channel) || !strings.HasPrefix(channel, "presence-") {
 		http.Error(w, "Users are only available for presence channels", http.StatusBadRequest)
 		return
@@ -340,10 +349,11 @@ func (a *API) HandleChannelUsers(w http.ResponseWriter, r *http.Request, appID, 
 }
 
 func (a *API) HandleTerminateUserConnections(w http.ResponseWriter, r *http.Request, appID, userID string) {
-	_, _, ok := a.prepareRequest(w, r, appID, http.MethodPost, true)
-	if !ok {
+	_, _, release := a.prepareRequest(w, r, appID, http.MethodPost, true)
+	if release == nil {
 		return
 	}
+	defer release()
 	if !core.IsValidUserID(userID) {
 		http.Error(w, "Invalid user id", http.StatusBadRequest)
 		return
@@ -355,16 +365,16 @@ func (a *API) HandleTerminateUserConnections(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-func (a *API) prepareRequest(w http.ResponseWriter, r *http.Request, appID, method string, withBody bool) (*config.AppConfig, []byte, bool) {
+func (a *API) prepareRequest(w http.ResponseWriter, r *http.Request, appID, method string, withBody bool) (*config.AppConfig, []byte, func()) {
 	if r.Method != method {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return nil, nil, false
+		return nil, nil, nil
 	}
 
 	appCfg := a.configManager.GetAppByID(appID)
 	if appCfg == nil {
 		http.Error(w, "App not found", http.StatusNotFound)
-		return nil, nil, false
+		return nil, nil, nil
 	}
 
 	var body []byte
@@ -372,16 +382,22 @@ func (a *API) prepareRequest(w http.ResponseWriter, r *http.Request, appID, meth
 		var ok bool
 		body, ok = readRequestBody(w, r)
 		if !ok {
-			return nil, nil, false
+			return nil, nil, nil
 		}
 	}
 
-	if err := authenticateRequest(r, body, appCfg); err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		a.globalHub.Debugger.Notify(appCfg.AppID, "auth_error", "", "", "REST API Auth Failed", err.Error())
-		return nil, nil, false
+	release, ok := a.configManager.AcquireApp(appCfg)
+	if !ok {
+		http.Error(w, "App configuration changed", http.StatusUnauthorized)
+		return nil, nil, nil
 	}
-	return appCfg, body, true
+	if err := authenticateRequest(r, body, appCfg); err != nil {
+		a.globalHub.Debugger.Notify(appCfg.AppID, "auth_error", "", "", "REST API Auth Failed", err.Error())
+		release()
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return nil, nil, nil
+	}
+	return appCfg, body, release
 }
 
 func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -414,10 +430,13 @@ func payloadFromQuery(r *http.Request) TriggerPayload {
 	query := r.URL.Query()
 	payload := TriggerPayload{
 		Name:     query.Get("name"),
-		Data:     query.Get("data"),
 		Channel:  query.Get("channel"),
 		SocketID: query.Get("socket_id"),
 		Info:     query.Get("info"),
+	}
+	if query.Has("data") {
+		data := query.Get("data")
+		payload.Data = &data
 	}
 	payload.Channels = append(payload.Channels, query["channels[]"]...)
 	payload.Channels = append(payload.Channels, query["channels"]...)
@@ -506,16 +525,12 @@ func parseInfoParam(raw string) ([]string, error) {
 // channelAttributes returns the requested info attributes that apply to a
 // channel. Attributes that do not apply are omitted, matching the HTTP API's
 // per-channel-type rules.
-func channelAttributes(hub *core.AppHub, channel string, fields []string) map[string]any {
+func channelAttributes(info core.ChannelInfo, channel string, fields []string) map[string]any {
 	attrs := make(map[string]any)
 	if len(fields) == 0 {
 		return attrs
 	}
 
-	info := core.ChannelInfo{}
-	if hub != nil {
-		info = hub.ChannelInfo(channel)
-	}
 	isPresence := strings.HasPrefix(channel, "presence-")
 
 	for _, field := range fields {
@@ -628,35 +643,34 @@ func authenticateRequestAt(r *http.Request, body []byte, appCfg *config.AppConfi
 
 // canonicalQueryString reconstructs the string used for Pusher request
 // signatures: every query parameter except auth_signature, sorted by key, with
-// keys lowercased and values left in their decoded form.
+// keys in lowercase and values left in their decoded form.
 func canonicalQueryString(query url.Values) (string, error) {
 	keys := make([]string, 0, len(query))
-	canonicalValues := make(map[string]string, len(query))
 
 	for key, values := range query {
-		lowerKey := strings.ToLower(key)
-
-		if len(values) != 1 {
-			return "", fmt.Errorf("Duplicate query parameter %q", lowerKey)
+		if key == "" || key != strings.ToLower(key) || strings.ContainsAny(key, "&=\r\n") {
+			return "", errors.New("Invalid query parameter name")
 		}
-
-		if lowerKey == "auth_signature" {
-			continue
+		if len(values) != 1 && key != "channels[]" && key != "channels" {
+			return "", fmt.Errorf("Duplicate query parameter %q", key)
 		}
-
-		if _, exists := canonicalValues[lowerKey]; exists {
-			return "", fmt.Errorf("Duplicate query parameter %q", lowerKey)
+		for _, value := range values {
+			if strings.ContainsAny(value, "&\r\n") {
+				return "", fmt.Errorf("Invalid query parameter value for %q", key)
+			}
 		}
-
-		canonicalValues[lowerKey] = values[0]
-		keys = append(keys, lowerKey)
+		if key != "auth_signature" {
+			keys = append(keys, key)
+		}
 	}
 
 	sort.Strings(keys)
 
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		parts = append(parts, key+"="+canonicalValues[key])
+		for _, value := range query[key] {
+			parts = append(parts, key+"="+value)
+		}
 	}
 
 	return strings.Join(parts, "&"), nil

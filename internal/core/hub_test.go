@@ -95,7 +95,7 @@ func TestAppHubSubscription(t *testing.T) {
 	client := &Client{SocketID: "123.456", Send: make(chan []byte)}
 	hub.RegisterClient(client)
 
-	hub.Subscribe(client, "my-channel", nil)
+	hub.TrySubscribeWithAck(client, "my-channel", nil, nil)
 
 	if len(hub.channels["my-channel"]) != 1 {
 		t.Errorf("Expected 1 subscriber in channel, got %d", len(hub.channels["my-channel"]))
@@ -110,19 +110,19 @@ func TestTrySubscribeEnforcesPresenceCap(t *testing.T) {
 	for i := 0; i < MaxPresenceMembersPerChannel; i++ {
 		client := &Client{SocketID: fmt.Sprintf("1.%d", i), Send: make(chan []byte, 1)}
 		hub.RegisterClient(client)
-		if _, accepted := hub.TrySubscribe(client, channel, &ChannelMember{UserID: fmt.Sprintf("user-%d", i)}); !accepted {
+		if _, accepted := hub.TrySubscribeWithAck(client, channel, &ChannelMember{UserID: fmt.Sprintf("user-%d", i)}, nil); !accepted {
 			t.Fatalf("Member %d was rejected before reaching the cap", i)
 		}
 	}
 
 	extra := &Client{SocketID: "1.extra", Send: make(chan []byte, 1)}
-	if _, accepted := hub.TrySubscribe(extra, channel, &ChannelMember{UserID: "extra"}); accepted {
+	if _, accepted := hub.TrySubscribeWithAck(extra, channel, &ChannelMember{UserID: "extra"}, nil); accepted {
 		t.Error("Expected a new user to be rejected once the presence cap is reached")
 	}
 
 	// An existing user reconnecting from another connection stays allowed.
 	returning := &Client{SocketID: "1.returning", Send: make(chan []byte, 1)}
-	if _, accepted := hub.TrySubscribe(returning, channel, &ChannelMember{UserID: "user-0"}); !accepted {
+	if _, accepted := hub.TrySubscribeWithAck(returning, channel, &ChannelMember{UserID: "user-0"}, nil); !accepted {
 		t.Error("Expected an existing presence user to be accepted")
 	}
 }
@@ -135,7 +135,7 @@ func TestPresenceCapCountsDistinctUsers(t *testing.T) {
 	// Many connections for the same user must not consume the member budget.
 	for i := 0; i < MaxPresenceMembersPerChannel; i++ {
 		client := &Client{SocketID: fmt.Sprintf("2.%d", i), Send: make(chan []byte, 1)}
-		if _, accepted := hub.TrySubscribe(client, channel, &ChannelMember{UserID: "same-user"}); !accepted {
+		if _, accepted := hub.TrySubscribeWithAck(client, channel, &ChannelMember{UserID: "same-user"}, nil); !accepted {
 			t.Fatalf("Tab %d was rejected even though only one distinct user is present", i)
 		}
 	}
@@ -143,7 +143,7 @@ func TestPresenceCapCountsDistinctUsers(t *testing.T) {
 	// A genuinely new user still fits: the cap is 100 distinct users, not
 	// 100 connections.
 	newClient := &Client{SocketID: "2.new", Send: make(chan []byte, 1)}
-	if _, accepted := hub.TrySubscribe(newClient, channel, &ChannelMember{UserID: "new-user"}); !accepted {
+	if _, accepted := hub.TrySubscribeWithAck(newClient, channel, &ChannelMember{UserID: "new-user"}, nil); !accepted {
 		t.Error("Expected a new user to be accepted when the channel has one distinct user")
 	}
 }
@@ -154,7 +154,7 @@ func TestSubscriptionInfoTracksChannelCount(t *testing.T) {
 
 	client := &Client{SocketID: "3.1", Send: make(chan []byte, 1)}
 	for _, channel := range []string{"one", "two", "three"} {
-		if _, accepted := hub.TrySubscribe(client, channel, nil); !accepted {
+		if _, accepted := hub.TrySubscribeWithAck(client, channel, nil, nil); !accepted {
 			t.Fatalf("Failed to subscribe to %q", channel)
 		}
 	}
@@ -165,7 +165,7 @@ func TestSubscriptionInfoTracksChannelCount(t *testing.T) {
 	}
 
 	// Re-subscribing to an existing channel must not inflate the count.
-	hub.TrySubscribe(client, "two", nil)
+	hub.TrySubscribeWithAck(client, "two", nil, nil)
 	if count, _ := hub.SubscriptionInfo(client, "two"); count != 3 {
 		t.Errorf("Re-subscribe changed the channel count to %d", count)
 	}
@@ -200,8 +200,8 @@ func TestAppHubUnsubscribeBroadcastsMemberRemoved(t *testing.T) {
 	hub.RegisterClient(client2)
 
 	const channel = `presence-"chat"`
-	hub.Subscribe(client1, channel, &ChannelMember{UserID: `user-"one"`})
-	hub.Subscribe(client2, channel, &ChannelMember{UserID: "user-two"})
+	hub.TrySubscribeWithAck(client1, channel, &ChannelMember{UserID: `user-"one"`}, nil)
+	hub.TrySubscribeWithAck(client2, channel, &ChannelMember{UserID: "user-two"}, nil)
 
 	hub.Unsubscribe(client1, channel)
 
@@ -257,7 +257,7 @@ func TestHubCloseFlushesCleanupWebhooksBeforeStoppingQueue(t *testing.T) {
 
 	client := &Client{SocketID: "1.1", Send: make(chan []byte, 8)}
 	hub.RegisterClient(client)
-	if _, accepted := hub.Subscribe(client, "presence-chat", &ChannelMember{UserID: "user-1"}); !accepted {
+	if _, accepted := hub.TrySubscribeWithAck(client, "presence-chat", &ChannelMember{UserID: "user-1"}, nil); !accepted {
 		t.Fatal("Expected presence subscription to be accepted")
 	}
 
@@ -325,7 +325,7 @@ func TestGlobalHubRemoveAppHub(t *testing.T) {
 	global.RemoveAppHub("app1")
 	global.RemoveAppHub("app1") // must be idempotent
 
-	if global.HasAppHub("app1") {
+	if global.GetAppHub("app1") != nil {
 		t.Fatal("Expected app hub to be removed")
 	}
 
@@ -353,6 +353,12 @@ func TestGlobalHub(t *testing.T) {
 	}
 }
 
+func presenceSnapshot(hub *AppHub, channel string) map[string]json.RawMessage {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	return hub.presenceMembersLocked(channel)
+}
+
 func TestAppHubGetPresenceMembers(t *testing.T) {
 	hub := NewAppHub("test-app", nil)
 
@@ -368,7 +374,7 @@ func TestAppHubGetPresenceMembers(t *testing.T) {
 	channelName := "presence-chat"
 
 	// Test on empty channel
-	members := hub.GetPresenceMembers(channelName)
+	members := presenceSnapshot(hub, channelName)
 	if len(members) != 0 {
 		t.Errorf("Expected 0 presence members, got %d", len(members))
 	}
@@ -378,9 +384,9 @@ func TestAppHubGetPresenceMembers(t *testing.T) {
 		UserID:   "user1",
 		UserInfo: []byte(`{"name":"Alice"}`),
 	}
-	hub.Subscribe(client1, channelName, member1)
+	hub.TrySubscribeWithAck(client1, channelName, member1, nil)
 
-	members = hub.GetPresenceMembers(channelName)
+	members = presenceSnapshot(hub, channelName)
 	if len(members) != 1 {
 		t.Errorf("Expected 1 presence member, got %d", len(members))
 	}
@@ -393,16 +399,16 @@ func TestAppHubGetPresenceMembers(t *testing.T) {
 		UserID:   "user2",
 		UserInfo: []byte(`{"name":"Bob"}`),
 	}
-	hub.Subscribe(client2, channelName, member2)
+	hub.TrySubscribeWithAck(client2, channelName, member2, nil)
 
 	// Add another connection for user 1
 	member1_copy := &ChannelMember{
 		UserID:   "user1",
 		UserInfo: []byte(`{"name":"Alice"}`), // Same user info
 	}
-	hub.Subscribe(client3, channelName, member1_copy)
+	hub.TrySubscribeWithAck(client3, channelName, member1_copy, nil)
 
-	members = hub.GetPresenceMembers(channelName)
+	members = presenceSnapshot(hub, channelName)
 	if len(members) != 2 {
 		t.Errorf("Expected 2 unique presence members, got %d", len(members))
 	}
@@ -423,7 +429,7 @@ func TestAppHubBroadcastToChannelAfterClientClose(t *testing.T) {
 
 	client := &Client{SocketID: "123.1", Send: make(chan []byte, 1)}
 	hub.RegisterClient(client)
-	hub.Subscribe(client, "race-channel", nil)
+	hub.TrySubscribeWithAck(client, "race-channel", nil, nil)
 
 	done := make(chan struct{})
 	go func() {
@@ -464,10 +470,10 @@ func TestAppHubBroadcastToChannel(t *testing.T) {
 	hub.RegisterClient(client3)
 	hub.RegisterClient(clientFull)
 
-	hub.Subscribe(client1, channelName, nil)
-	hub.Subscribe(client2, channelName, nil)
-	hub.Subscribe(client3, channelName, nil)
-	hub.Subscribe(clientFull, channelName, nil)
+	hub.TrySubscribeWithAck(client1, channelName, nil, nil)
+	hub.TrySubscribeWithAck(client2, channelName, nil, nil)
+	hub.TrySubscribeWithAck(client3, channelName, nil, nil)
+	hub.TrySubscribeWithAck(clientFull, channelName, nil, nil)
 
 	payload := []byte(`{"event":"my_event","data":"hello"}`)
 
@@ -538,7 +544,7 @@ func TestAppHubCloseDrainsQueuedWebhooks(t *testing.T) {
 
 	c := &Client{AppHub: hub, Send: make(chan []byte, 16), SocketID: "c1"}
 	hub.RegisterClient(c)
-	hub.Subscribe(c, "ch-drain", nil)
+	hub.TrySubscribeWithAck(c, "ch-drain", nil, nil)
 
 	hub.Close()
 
@@ -567,18 +573,18 @@ func TestPresenceResubscribeSameUserDedupe(t *testing.T) {
 	hub.RegisterClient(c)
 
 	member := &ChannelMember{UserID: "user-1", UserInfo: json.RawMessage(`{"name":"A"}`)}
-	isNew, accepted := hub.TrySubscribe(c, "presence-room", member)
+	isNew, accepted := hub.TrySubscribeWithAck(c, "presence-room", member, nil)
 	if !accepted || !isNew {
 		t.Fatalf("Expected first subscribe to be accepted and new user, got accepted=%v isNew=%v", accepted, isNew)
 	}
 
-	isNew2, accepted2 := hub.TrySubscribe(c, "presence-room", member)
+	isNew2, accepted2 := hub.TrySubscribeWithAck(c, "presence-room", member, nil)
 	if !accepted2 || isNew2 {
 		t.Fatalf("Expected duplicate subscribe to be accepted and not new user, got accepted=%v isNew=%v", accepted2, isNew2)
 	}
 
 	hub.Unsubscribe(c, "presence-room")
-	if members := hub.GetPresenceMembers("presence-room"); len(members) != 0 {
+	if members := presenceSnapshot(hub, "presence-room"); len(members) != 0 {
 		t.Fatalf("Expected 0 presence members after single unsubscribe, got %d", len(members))
 	}
 }
@@ -600,7 +606,7 @@ func TestAppHubConcurrency(t *testing.T) {
 			hub.RegisterClient(c)
 			ch := fmt.Sprintf("presence-ch-%d", id%3)
 			member := &ChannelMember{UserID: fmt.Sprintf("user-%d", id%4), UserInfo: json.RawMessage(`{}`)}
-			hub.TrySubscribe(c, ch, member)
+			hub.TrySubscribeWithAck(c, ch, member, nil)
 			hub.BroadcastToChannel(ch, []byte(`{"event":"ping"}`), "")
 			hub.IsSubscribed(c, ch)
 			hub.Unsubscribe(c, ch)

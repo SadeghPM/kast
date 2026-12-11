@@ -362,10 +362,11 @@ func TestHandleEventsValidation(t *testing.T) {
 	for i := range tooManyChannels {
 		tooManyChannels[i] = "channel-" + fmt.Sprint(i)
 	}
+	emptyObject := "{}"
 	tooManyBody, err := json.Marshal(TriggerPayload{
 		Name:     "my-event",
 		Channels: tooManyChannels,
-		Data:     "{}",
+		Data:     &emptyObject,
 	})
 	if err != nil {
 		t.Fatalf("Failed to marshal payload: %v", err)
@@ -377,6 +378,7 @@ func TestHandleEventsValidation(t *testing.T) {
 	}{
 		{"missing event name", []byte(`{"channel":"my-channel","data":"{}"}`)},
 		{"missing channels", []byte(`{"name":"my-event","data":"{}"}`)},
+		{"missing data", []byte(`{"name":"my-event","channel":"my-channel"}`)},
 		{"too many channels", tooManyBody},
 		{"empty channel", []byte(`{"name":"my-event","channel":"","data":"{}"}`)},
 	}

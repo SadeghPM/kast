@@ -5,7 +5,6 @@
        Constants & storage helpers
        ============================================================ */
 
-    const TOKEN_KEY = 'kast_admin_token';
     const THEME_KEY = 'kast_dashboard_theme';
     const ACTIVE_APP_KEY = 'kast_active_app';
     const MAX_EVENTS = 200;
@@ -143,6 +142,7 @@
         activeAppId: null,
         events: [],
         pausedBuffer: [],
+        pausedDropped: 0,
         paused: false,
         view: 'debug',
         socket: null,
@@ -153,6 +153,7 @@
         healthTimer: null,
         lastFocus: null,
         secretVisible: false,
+        settingsRevision: '',
         appToDelete: null,
         renderFrame: null,
         nextEventId: 1
@@ -339,12 +340,11 @@
 
     function clearStoredSession() {
         state.token = '';
-        storageRemove(TOKEN_KEY);
         storageRemove(ACTIVE_APP_KEY);
     }
 
-    async function authenticate(candidate, { silent = false } = {}) {
-        if (!silent) setButtonLoading(saveTokenButton, true, 'Signing in…');
+    async function authenticate(candidate) {
+        setButtonLoading(saveTokenButton, true, 'Signing in…');
         clearLoginError();
 
         try {
@@ -371,8 +371,7 @@
             const data = await response.json();
             state.token = candidate;
             state.host = data && typeof data.host === 'string' ? data.host : '';
-            state.apps = data && Array.isArray(data.apps) ? data.apps : (Array.isArray(data) ? data : []);
-            storageSet(TOKEN_KEY, candidate);
+            state.apps = data && Array.isArray(data.apps) ? data.apps : [];
 
             clearLoginError();
             loginView.hidden = true;
@@ -380,14 +379,14 @@
 
             initWorkspace();
 
-            if (!silent) toast('Signed in', 'success');
+            toast('Signed in', 'success');
         } catch (error) {
             const message = error && error.message
                 ? error.message
                 : 'Could not reach the dashboard API. Check that the server is running.';
             showLogin(message);
         } finally {
-            if (!silent) setButtonLoading(saveTokenButton, false);
+            setButtonLoading(saveTokenButton, false);
         }
     }
 
@@ -400,7 +399,8 @@
 
     async function apiFetch(url, options = {}) {
         const headers = new Headers(options.headers || {});
-        headers.set('Authorization', `Bearer ${state.token}`);
+        const token = state.token;
+        headers.set('Authorization', `Bearer ${token}`);
 
         const response = await fetch(url, {
             ...options,
@@ -408,7 +408,7 @@
             cache: 'no-store'
         });
 
-        if (response.status === 401) {
+        if (response.status === 401 && state.token === token) {
             handleSessionExpired();
             throw new Error('Your session expired. Sign in again.');
         }
@@ -784,6 +784,7 @@
         overviewWebhooks.value = (app.webhooks || []).join('\n');
         overviewMaxConnections.value = String(app.max_connections || 0);
         overviewSubscriptionCount.checked = Boolean(app.subscription_count);
+        state.settingsRevision = app.revision;
 
         settingsAppLabel.textContent = app.app_id;
         dangerAppName.textContent = app.app_id;
@@ -870,6 +871,7 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     app_id: app.app_id,
+                    expected_revision: state.settingsRevision,
                     allowed_origins: origins,
                     webhooks,
                     max_connections: maxConnections,
@@ -883,7 +885,7 @@
 
             const updated = await response.json();
             replaceApp(updated);
-            renderOverview();
+            if (state.activeAppId === app.app_id) renderOverview();
             toast('Configuration saved', 'success');
         } catch (error) {
             if (error && error.message) {
@@ -1053,13 +1055,14 @@
         }
 
         const rawData = creatorData.value.trim();
-        let data = rawData;
+        let data = JSON.stringify(rawData);
 
         if (rawData) {
             try {
-                data = JSON.parse(rawData);
-            } catch (error) {
+                JSON.parse(rawData);
                 data = rawData;
+            } catch (error) {
+                /* Send plain text when it isn't JSON. */
             }
         }
 
@@ -1069,12 +1072,7 @@
             const response = await apiFetch('/api/trigger', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    app_id: app.app_id,
-                    channel,
-                    event: eventName,
-                    data
-                })
+                body: `{"app_id":${JSON.stringify(app.app_id)},"channel":${JSON.stringify(channel)},"event":${JSON.stringify(eventName)},"data":${data}}`
             });
 
             if (!response.ok) {
@@ -1210,7 +1208,7 @@
             ticket = await fetchWsTicket();
         } catch (error) {
             /* apiFetch has already handled an expired session (401). */
-            if (!state.token) return;
+            if (!state.token || state.socketGeneration !== generationFor) return;
             scheduleReconnect();
             return;
         }
@@ -1238,7 +1236,6 @@
             state.reconnectAttempts = 0;
             setWsStatus('connected');
         });
-
         socket.addEventListener('message', (event) => {
             if (generation !== state.socketGeneration) return;
 
@@ -1258,9 +1255,6 @@
             scheduleReconnect();
         });
 
-        socket.addEventListener('error', () => {
-            /* A close event follows and handles the retry. */
-        });
     }
 
     function disconnectSocket() {
@@ -1291,8 +1285,26 @@
 
         setWsStatus('reconnecting');
         if (state.reconnectTimer) window.clearTimeout(state.reconnectTimer);
-        state.reconnectTimer = window.setTimeout(() => {
+        state.reconnectTimer = window.setTimeout(async () => {
             state.reconnectTimer = null;
+            const generation = state.socketGeneration;
+            try {
+                const response = await apiFetch('/api/apps');
+                if (response.ok) {
+                    const data = await response.json();
+                    if (generation !== state.socketGeneration) return;
+                    state.apps = data.apps;
+                    state.host = data.host;
+                    if (!activeApp()) {
+                        initWorkspace();
+                        return;
+                    }
+                    populateAppSelector();
+                }
+            } catch (error) {
+                /* The next connection attempt handles transient failures. */
+            }
+            if (generation !== state.socketGeneration) return;
             openSocket();
         }, delay);
     }
@@ -1309,7 +1321,8 @@
         client_event: 'badge-warning',
         webhook_success: 'badge-success',
         webhook_error: 'badge-danger',
-        subscription_error: 'badge-danger',
+        stream_gap: 'badge-warning',
+        unsubscription: 'badge-info',
         api_error: 'badge-danger',
         connection_error: 'badge-danger',
         auth_error: 'badge-danger'
@@ -1319,7 +1332,9 @@
         const normalized = {
             id: state.nextEventId++,
             type: typeof event.type === 'string' && event.type ? event.type : 'event',
-            event: event.event || '',
+            event: event.type === 'stream_gap'
+                ? `${event.dropped} debug events dropped`
+                : (event.event || ''),
             channel: event.channel || '',
             socket_id: event.socket_id || '',
             data: event.data == null ? '' : String(event.data),
@@ -1330,6 +1345,7 @@
             state.pausedBuffer.unshift(normalized);
             if (state.pausedBuffer.length > MAX_EVENTS) {
                 state.pausedBuffer.length = MAX_EVENTS;
+                state.pausedDropped += 1;
             }
             updatePauseUI();
             return;
@@ -1357,6 +1373,7 @@
         }
         state.events = [];
         state.pausedBuffer = [];
+        state.pausedDropped = 0;
         state.paused = false;
         updatePauseUI();
         renderEvents();
@@ -1366,6 +1383,11 @@
         pauseText.textContent = state.paused ? 'Resume' : 'Pause';
         btnPause.setAttribute('aria-pressed', String(state.paused));
 
+        if (state.pausedDropped > 0) {
+            pauseCount.title = `${state.pausedDropped} older buffered events dropped`;
+        } else {
+            pauseCount.removeAttribute('title');
+        }
         pauseIcon.innerHTML = state.paused
             ? '<polygon points="6 3 20 12 6 21 6 3"></polygon>'
             : '<rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect>';
@@ -1398,23 +1420,11 @@
     }
 
     function formatPayload(value) {
-        if (value == null || value === '') return '';
-
-        let parsed = value;
-        if (typeof value === 'string') {
-            try {
-                parsed = JSON.parse(value);
-            } catch (error) {
-                return value;
-            }
-        }
-
-        if (typeof parsed === 'string') return parsed;
-
+        if (!value || !value.startsWith('"')) return value;
         try {
-            return JSON.stringify(parsed, null, 2);
+            return JSON.parse(value);
         } catch (error) {
-            return String(value);
+            return value;
         }
     }
 
@@ -1459,12 +1469,11 @@
     function renderEvents() {
         const query = searchInput.value.trim().toLowerCase();
         const filtered = query
-            ? state.events.filter((event) => (
-                [event.type, event.event, event.channel, event.socket_id, event.data]
-                    .join(' ')
-                    .toLowerCase()
-                    .includes(query)
-            ))
+            ? state.events.filter((event) => {
+                event.searchText ??= [event.type, event.event, event.channel, event.socket_id, event.data]
+                    .join(' ').toLowerCase();
+                return event.searchText.includes(query);
+            })
             : state.events;
 
         const total = state.events.length;
@@ -1477,69 +1486,85 @@
         }
 
         if (filtered.length === 0) {
-            eventLog.innerHTML = emptyStateMarkup(total > 0 && Boolean(query));
+            const empty = total > 0 && Boolean(query) ? 'filtered' : (state.paused ? 'paused' : 'listening');
+            if (eventLog.dataset.empty !== empty) {
+                eventLog.innerHTML = emptyStateMarkup(empty === 'filtered');
+                eventLog.dataset.empty = empty;
+            }
             return;
         }
 
+        delete eventLog.dataset.empty;
         const stream = eventLog.closest('.event-stream');
         const wasNearTop = stream ? stream.scrollTop < 40 : true;
-        const openIds = new Set();
-        eventLog.querySelectorAll('.event-payload[open]').forEach((el) => {
-            if (el.dataset.eventId) openIds.add(el.dataset.eventId);
-        });
+        const visible = new Set(filtered.map((event) => String(event.id)));
+        for (const child of Array.from(eventLog.children)) {
+            if (!visible.has(child.dataset.eventId)) child.remove();
+        }
 
-        const rows = filtered.map((event) => {
-            const time = formatEventTime(event.time);
-            const badgeClass = BADGE_CLASSES[event.type] || 'badge-neutral';
-            const title = event.event || event.type.replace(/_/g, ' ');
-            const payload = formatPayload(event.data);
-
-            let meta = '';
-            if (event.channel) {
-                meta += `<span class="event-chip"><span class="chip-key">channel</span>${escapeHtml(event.channel)}</span>`;
+        let next = eventLog.firstElementChild;
+        for (const event of filtered) {
+            event.row ??= buildEventRow(event);
+            if (event.row === next) {
+                next = next.nextElementSibling;
+            } else {
+                eventLog.insertBefore(event.row, next);
             }
-            if (event.socket_id) {
-                meta += `<span class="event-chip"><span class="chip-key">socket</span>${escapeHtml(event.socket_id)}</span>`;
-            }
-
-            const openAttr = openIds.has(String(event.id)) ? ' open' : '';
-            const payloadMarkup = payload
-                ? `<details class="event-payload" data-event-id="${event.id}"${openAttr}>
-                        <summary>Payload</summary>
-                        <pre>${escapeHtml(payload)}</pre>
-                   </details>`
-                : '';
-
-            return `
-                <div class="event-row">
-                    <div class="event-time" title="${escapeHtml(time.title)}">${time.clock}<span class="ms">.${time.ms}</span></div>
-                    <div class="event-main">
-                        <div class="event-line">
-                            <span class="badge ${badgeClass}">${escapeHtml(event.type)}</span>
-                            <span class="event-name">${escapeHtml(title)}</span>
-                            ${meta}
-                        </div>
-                        ${payloadMarkup}
-                    </div>
-                </div>
-            `;
-        });
-
-        eventLog.innerHTML = rows.join('');
-
+        }
         if (stream && wasNearTop) stream.scrollTop = 0;
+    }
+
+    function buildEventRow(event) {
+        const time = formatEventTime(event.time);
+        const badgeClass = BADGE_CLASSES[event.type] || 'badge-neutral';
+        const title = event.event || event.type.replace(/_/g, ' ');
+        const payload = formatPayload(event.data);
+
+        let meta = '';
+        if (event.channel) {
+            meta += `<span class="event-chip"><span class="chip-key">channel</span>${escapeHtml(event.channel)}</span>`;
+        }
+        if (event.socket_id) {
+            meta += `<span class="event-chip"><span class="chip-key">socket</span>${escapeHtml(event.socket_id)}</span>`;
+        }
+
+        const payloadMarkup = payload
+            ? `<details class="event-payload">
+                    <summary>Payload</summary>
+                    <pre>${escapeHtml(payload)}</pre>
+               </details>`
+            : '';
+
+        const template = document.createElement('template');
+        template.innerHTML = `
+            <div class="event-row" data-event-id="${event.id}">
+                <div class="event-time" title="${escapeHtml(time.title)}">${time.clock}<span class="ms">.${time.ms}</span></div>
+                <div class="event-main">
+                    <div class="event-line">
+                        <span class="badge ${badgeClass}">${escapeHtml(event.type)}</span>
+                        <span class="event-name">${escapeHtml(title)}</span>
+                        ${meta}
+                    </div>
+                    ${payloadMarkup}
+                </div>
+            </div>
+        `;
+        return template.content.firstElementChild;
     }
 
     btnPause.addEventListener('click', () => {
         if (state.paused) {
             state.paused = false;
             const buffered = state.pausedBuffer.length;
+            const dropped = state.pausedDropped;
+            state.pausedDropped = 0;
 
             if (buffered > 0) {
                 state.events = state.pausedBuffer.concat(state.events).slice(0, MAX_EVENTS);
                 state.pausedBuffer = [];
                 renderEvents();
-                toast(`Resumed · ${buffered} buffered event${buffered === 1 ? '' : 's'}`, 'info');
+                const summary = `Resumed · ${buffered} buffered event${buffered === 1 ? '' : 's'}`;
+                toast(dropped ? `${summary} · ${dropped} dropped` : summary, dropped ? 'error' : 'info');
             } else if (state.events.length === 0) {
                 renderEvents();
             }
@@ -1555,6 +1580,7 @@
     btnClear.addEventListener('click', () => {
         state.events = [];
         state.pausedBuffer = [];
+        state.pausedDropped = 0;
         updatePauseUI();
         renderEvents();
     });
@@ -1637,11 +1663,6 @@
     syncSearchClear();
     setWsStatus('idle');
 
-    const savedToken = storageGet(TOKEN_KEY);
-    if (savedToken) {
-        state.token = savedToken;
-        authenticate(savedToken, { silent: true });
-    } else {
-        showLogin();
-    }
+    storageRemove('kast_admin_token');
+    showLogin();
 })();

@@ -10,8 +10,8 @@ admin_token: "REPLACE_WITH_A_LONG_RANDOM_TOKEN"
 debug: false
 apps:
   - app_id: "my-app-id-1"
-    app_key: "my-app-key-1"
-    app_secret: "my-app-secret-1"
+    app_key: "REPLACE_WITH_A_RANDOM_APP_KEY"
+    app_secret: "REPLACE_WITH_A_RANDOM_APP_SECRET"
     allowed_origins: ["*"]
     webhooks: []
     # Opt in to pusher_internal:subscription_count frames, the
@@ -21,7 +21,7 @@ apps:
     # Connections over the limit are closed with code 4004.
     max_connections: 0
   - app_id: "my-app-id-2"
-    app_key: "my-app-key-2"
-    app_secret: "my-app-secret-2"
+    app_key: "REPLACE_WITH_A_DIFFERENT_RANDOM_APP_KEY"
+    app_secret: "REPLACE_WITH_A_DIFFERENT_RANDOM_APP_SECRET"
     allowed_origins: ["http://localhost:3000", "https://example.com"]
     webhooks: ["https://example.com/pusher/webhook"]

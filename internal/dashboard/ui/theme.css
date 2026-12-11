@@ -290,18 +290,6 @@ kbd {
     height: 18px;
 }
 
-.brand-badge {
-    margin-left: 1px;
-    padding: 2px 5px;
-    border: 1px solid var(--border-strong);
-    border-radius: 4px;
-    color: var(--text-3);
-    font-family: var(--font-mono);
-    font-size: 9px;
-    font-weight: 600;
-    letter-spacing: 0.1em;
-}
-
 .window-dots {
     display: flex;
     gap: 5px;

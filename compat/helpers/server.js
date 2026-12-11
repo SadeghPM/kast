@@ -1,7 +1,7 @@
 'use strict';
 
 const { execFileSync, spawn } = require('node:child_process');
-const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -10,10 +10,6 @@ const path = require('node:path');
 const { createBackend } = require('./rest');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -32,8 +28,8 @@ function waitForPort(port, child = null, timeout = 15000) {
 
   return new Promise((resolve, reject) => {
     const tryConnect = () => {
-      if (child && child.exitCode !== null) {
-        reject(new Error(`Server exited early with code ${child.exitCode}`));
+      if (child && (!child.pid || child.exitCode !== null || child.signalCode !== null)) {
+        reject(new Error(`Server failed to start (exit code ${child.exitCode}, signal ${child.signalCode})`));
         return;
       }
       const socket = net.connect({ port, host: '127.0.0.1' });
@@ -146,6 +142,13 @@ async function startServer({ webhookUrl } = {}) {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  let exited = false;
+  const exit = new Promise((resolve) => {
+    child.once('close', () => {
+      exited = true;
+      resolve();
+    });
+  });
 
   const capture = (chunk) => {
     const text = chunk.toString();
@@ -155,6 +158,7 @@ async function startServer({ webhookUrl } = {}) {
 
   child.stdout.on('data', capture);
   child.stderr.on('data', capture);
+  child.once('error', (error) => capture(`\n[server startup error: ${error.message}]\n`));
   child.once('exit', (code, signal) => {
     const line = `\n[server exited code=${code} signal=${signal}]\n`;
     logs += line;
@@ -164,9 +168,9 @@ async function startServer({ webhookUrl } = {}) {
   try {
     await waitForPort(port, child);
   } catch (err) {
-    child.kill('SIGKILL');
-    await once(child, 'exit').catch(() => {});
-    logStream.end();
+    if (!exited) child.kill('SIGKILL');
+    await exit;
+    await new Promise((resolve) => logStream.end(resolve));
     throw new Error(`${err.message}\n--- server log ---\n${logs}`);
   }
 
@@ -223,12 +227,12 @@ async function startServer({ webhookUrl } = {}) {
     backends,
     logs: () => logs,
     async stop() {
-      if (child.exitCode === null) {
+      if (!exited) {
         child.kill('SIGTERM');
-        await Promise.race([once(child, 'exit'), delay(3000)]);
-        if (child.exitCode === null) {
+        await Promise.race([exit, delay(3000, undefined, { ref: false })]);
+        if (!exited) {
           child.kill('SIGKILL');
-          await Promise.race([once(child, 'exit'), delay(1000)]);
+          await exit;
         }
       }
 
@@ -241,9 +245,4 @@ async function startServer({ webhookUrl } = {}) {
   };
 }
 
-module.exports = {
-  delay,
-  getFreePort,
-  startServer,
-  waitForPort,
-};
+module.exports = { startServer };

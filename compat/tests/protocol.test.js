@@ -733,6 +733,27 @@ describe('subscription counts', () => {
     await waitForSubscription(channel);
     assert.equal(await unexpected, false);
   });
+
+  test('existing subscribers receive count updates on joins and departures', async (t) => {
+    const options = { backend: server.backends.count, key: 'count-key' };
+    const first = await makeConnectedClient(t, options);
+    const second = await makeConnectedClient(t, options);
+    const name = channelName('count');
+    const channel = first.subscribe(name);
+    await waitForSubscription(channel);
+
+    const joined = waitForEvent(channel, 'pusher:subscription_count', {
+      predicate: (event) => event.subscription_count === 2,
+    });
+    await subscribeClient(second, name);
+    await joined;
+
+    const left = waitForEvent(channel, 'pusher:subscription_count', {
+      predicate: (event) => event.subscription_count === 1,
+    });
+    second.unsubscribe(name);
+    await left;
+  });
 });
 
 describe('REST API', () => {

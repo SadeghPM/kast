@@ -8,13 +8,16 @@ import (
 )
 
 const (
+	// MaxEventDataBytes is the publish API's event data limit.
+	MaxEventDataBytes = 10000
+
 	// MaxChannelNameLength matches the official Pusher limit.
-	MaxChannelNameLength = 200
+	MaxChannelNameLength = 164
 
 	// MaxPresenceMembersPerChannel bounds the size of a presence member list.
 	MaxPresenceMembersPerChannel = 100
 	// MaxPresenceUserInfoBytes bounds the user_info blob accepted on subscribe.
-	MaxPresenceUserInfoBytes = 4096
+	MaxPresenceUserInfoBytes = 1024
 	// MaxPresenceChannelDataBytes bounds the whole channel_data JSON object.
 	MaxPresenceChannelDataBytes = 8192
 	// MaxPresenceUserIDLength bounds a presence user_id.
@@ -36,8 +39,8 @@ const (
 
 	// ClientEventLimit / ClientEventWindow implement a fixed-window rate limit
 	// for client-originated events on a single connection.
-	ClientEventLimit  = 100
-	ClientEventWindow = 10 * time.Second
+	ClientEventLimit  = 10
+	ClientEventWindow = time.Second
 
 	// CacheTTL is how long the last event of a cache channel is retained.
 	// Official Pusher documents a TTL of up to 30 minutes.

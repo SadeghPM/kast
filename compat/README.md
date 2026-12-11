@@ -70,7 +70,7 @@ Useful environment variables:
 - Dashboard and admin HTTP APIs
 - Reconnection and automatic resubscription
 - Rate limits
-- Encrypted channels and user sign-in / watchlist events
+- Encrypted channels
 
 ## Why not run the official `pusher-js` integration tests directly?
 

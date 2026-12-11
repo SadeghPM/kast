@@ -11,4 +11,4 @@ COPY --from=builder /kast /usr/local/bin/kast
 WORKDIR /app
 EXPOSE 6001 5174 9601
 ENTRYPOINT ["/usr/local/bin/kast"]
-CMD ["-config", "/app/config.yaml"]
+CMD ["-config", "/app/config/config.yaml", "-dashboard-bind", "0.0.0.0", "-metrics-bind", "0.0.0.0"]

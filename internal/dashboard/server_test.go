@@ -28,10 +28,9 @@ func newDashboardTestServer() *Server {
 func TestWebSocketTicketFlow(t *testing.T) {
 	s := newDashboardTestServer()
 
-	// Unauthenticated ticket requests must be rejected by the caller's auth
-	// middleware; handleTicket itself only issues tickets.
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/ticket", nil)
+	req.Header.Set("Authorization", "Bearer secret-token-123456")
 	s.handleTicket(rr, req)
 
 	if rr.Code != http.StatusCreated {
@@ -47,12 +46,12 @@ func TestWebSocketTicketFlow(t *testing.T) {
 
 	// A ticket authorizes the WebSocket request...
 	wsReq := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1&ticket="+body.Ticket, nil)
-	if s.authorizeWebSocket(wsReq) != wsAuthOK {
+	if s.authorizeWebSocket(wsReq, s.configManager.GetConfig()) != authAllowed {
 		t.Fatal("Expected a fresh ticket to authorize the WebSocket request")
 	}
 
 	// ...exactly once.
-	if s.authorizeWebSocket(wsReq) != wsAuthUnauthorized {
+	if s.authorizeWebSocket(wsReq, s.configManager.GetConfig()) != authRejected {
 		t.Fatal("Expected a used ticket to be rejected on a second attempt")
 	}
 }
@@ -61,11 +60,11 @@ func TestWebSocketTicketExpiry(t *testing.T) {
 	s := newDashboardTestServer()
 
 	s.ticketsMu.Lock()
-	s.tickets["expired-ticket"] = time.Now().Add(-time.Second)
+	s.tickets["expired-ticket"] = wsTicket{expiresAt: time.Now().Add(-time.Second), tokenDone: s.configManager.GetConfig().AdminTokenDone()}
 	s.ticketsMu.Unlock()
 
 	req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1&ticket=expired-ticket", nil)
-	if s.authorizeWebSocket(req) != wsAuthUnauthorized {
+	if s.authorizeWebSocket(req, s.configManager.GetConfig()) != authRejected {
 		t.Fatal("Expected an expired ticket to be rejected")
 	}
 }
@@ -75,20 +74,20 @@ func TestWebSocketRejectsQueryToken(t *testing.T) {
 
 	// The long-lived token must never be accepted in a URL: access logs and
 	// browser history would leak it. Tickets are the only browser credential.
-	if req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1&token=secret-token", nil); s.authorizeWebSocket(req) != wsAuthUnauthorized {
+	if req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1&token=secret-token", nil); s.authorizeWebSocket(req, s.configManager.GetConfig()) != authRejected {
 		t.Error("Expected the admin token in the query string to be rejected")
 	}
-	if req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1&token=wrong-token", nil); s.authorizeWebSocket(req) != wsAuthUnauthorized {
+	if req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1&token=wrong-token", nil); s.authorizeWebSocket(req, s.configManager.GetConfig()) != authRejected {
 		t.Error("Expected a wrong token in the query string to be rejected")
 	}
-	if req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1", nil); s.authorizeWebSocket(req) != wsAuthUnauthorized {
+	if req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1", nil); s.authorizeWebSocket(req, s.configManager.GetConfig()) != authRejected {
 		t.Error("Expected a request with no credentials to be rejected")
 	}
 
 	// A Bearer header remains available to non-browser clients.
 	req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1", nil)
 	req.Header.Set("Authorization", "Bearer secret-token-123456")
-	if s.authorizeWebSocket(req) != wsAuthOK {
+	if s.authorizeWebSocket(req, s.configManager.GetConfig()) != authAllowed {
 		t.Error("Expected a Bearer token to authorize the request")
 	}
 }
@@ -99,21 +98,21 @@ func TestWebSocketBearerAttemptsAreThrottled(t *testing.T) {
 	for i := 0; i < authMaxFailures; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1", nil)
 		req.Header.Set("Authorization", "Bearer wrong-token")
-		if got := s.authorizeWebSocket(req); got != wsAuthUnauthorized {
+		if got := s.authorizeWebSocket(req, s.configManager.GetConfig()); got != authRejected {
 			t.Fatalf("Attempt %d: expected unauthorized, got %v", i+1, got)
 		}
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/ws?app_id=app1", nil)
 	req.Header.Set("Authorization", "Bearer wrong-token")
-	if got := s.authorizeWebSocket(req); got != wsAuthLockedOut {
+	if got := s.authorizeWebSocket(req, s.configManager.GetConfig()); got != authLockedOut {
 		t.Fatalf("Expected the WebSocket path to honor the lockout, got %v", got)
 	}
 
 	// Even the correct token is refused while the lockout is active.
 	req = httptest.NewRequest(http.MethodGet, "/ws?app_id=app1", nil)
 	req.Header.Set("Authorization", "Bearer secret-token-123456")
-	if got := s.authorizeWebSocket(req); got != wsAuthLockedOut {
+	if got := s.authorizeWebSocket(req, s.configManager.GetConfig()); got != authLockedOut {
 		t.Fatalf("Expected the correct token to be refused during lockout, got %v", got)
 	}
 }
@@ -248,7 +247,7 @@ func newDiskDashboardTestServer(t *testing.T) *Server {
 
 func TestDashboardAuthMiddleware(t *testing.T) {
 	s := newDashboardTestServer()
-	h, err := s.handler()
+	h, err := s.Handler()
 	if err != nil {
 		t.Fatalf("handler() failed: %v", err)
 	}
@@ -280,7 +279,7 @@ func TestDashboardAuthMiddleware(t *testing.T) {
 	}
 
 	emptyCfgServer := NewServer(NewObserver(), config.NewManagerFromConfig(&config.Config{}), core.NewGlobalHub(nil, nil))
-	hEmpty, err := emptyCfgServer.handler()
+	hEmpty, err := emptyCfgServer.Handler()
 	if err != nil {
 		t.Fatalf("handler() failed: %v", err)
 	}
@@ -293,7 +292,7 @@ func TestDashboardAuthMiddleware(t *testing.T) {
 
 func TestDashboardAppsCRUDAndTrigger(t *testing.T) {
 	s := newDiskDashboardTestServer(t)
-	h, err := s.handler()
+	h, err := s.Handler()
 	if err != nil {
 		t.Fatalf("handler() failed: %v", err)
 	}

@@ -33,7 +33,7 @@ func TestSignInWatchlistOnlineOffline(t *testing.T) {
 	alice := testClient("1.1", 8)
 	hub.RegisterClient(alice)
 
-	status, ok := hub.SignIn(alice, "alice", json.RawMessage(`{"id":"alice"}`), []string{"bob", "carol"})
+	status, ok := hub.SignIn(alice, "alice", json.RawMessage(`{"id":"alice"}`), []string{"bob", "carol"}, nil)
 	if !ok {
 		t.Fatal("Expected signin to succeed")
 	}
@@ -43,7 +43,7 @@ func TestSignInWatchlistOnlineOffline(t *testing.T) {
 
 	bob := testClient("2.2", 8)
 	hub.RegisterClient(bob)
-	if _, ok := hub.SignIn(bob, "bob", json.RawMessage(`{"id":"bob"}`), nil); !ok {
+	if _, ok := hub.SignIn(bob, "bob", json.RawMessage(`{"id":"bob"}`), nil, nil); !ok {
 		t.Fatal("Expected bob signin to succeed")
 	}
 
@@ -76,7 +76,7 @@ func TestSignInWatchlistOnlineOffline(t *testing.T) {
 	// notification.
 	bobSecond := testClient("2.3", 8)
 	hub.RegisterClient(bobSecond)
-	if _, ok := hub.SignIn(bobSecond, "bob", json.RawMessage(`{"id":"bob"}`), nil); !ok {
+	if _, ok := hub.SignIn(bobSecond, "bob", json.RawMessage(`{"id":"bob"}`), nil, nil); !ok {
 		t.Fatal("Expected second bob signin to succeed")
 	}
 
@@ -122,10 +122,10 @@ func TestSignInRejectsDifferentUserOnSameConnection(t *testing.T) {
 	client := testClient("1.1", 1)
 	hub.RegisterClient(client)
 
-	if _, ok := hub.SignIn(client, "alice", json.RawMessage(`{"id":"alice"}`), nil); !ok {
+	if _, ok := hub.SignIn(client, "alice", json.RawMessage(`{"id":"alice"}`), nil, nil); !ok {
 		t.Fatal("Expected first signin to succeed")
 	}
-	if _, ok := hub.SignIn(client, "bob", json.RawMessage(`{"id":"bob"}`), nil); ok {
+	if _, ok := hub.SignIn(client, "bob", json.RawMessage(`{"id":"bob"}`), nil, nil); ok {
 		t.Fatal("Expected signin as a different user to fail")
 	}
 }
@@ -139,13 +139,13 @@ func TestTerminateUserConnections(t *testing.T) {
 	for _, client := range []*Client{first, second, firstUser} {
 		hub.RegisterClient(client)
 	}
-	if _, ok := hub.SignIn(first, "alice", json.RawMessage(`{"id":"alice"}`), nil); !ok {
+	if _, ok := hub.SignIn(first, "alice", json.RawMessage(`{"id":"alice"}`), nil, nil); !ok {
 		t.Fatal("Expected first signin to succeed")
 	}
-	if _, ok := hub.SignIn(second, "alice", json.RawMessage(`{"id":"alice"}`), nil); !ok {
+	if _, ok := hub.SignIn(second, "alice", json.RawMessage(`{"id":"alice"}`), nil, nil); !ok {
 		t.Fatal("Expected second signin to succeed")
 	}
-	if _, ok := hub.SignIn(firstUser, "bob", json.RawMessage(`{"id":"bob"}`), nil); !ok {
+	if _, ok := hub.SignIn(firstUser, "bob", json.RawMessage(`{"id":"bob"}`), nil, nil); !ok {
 		t.Fatal("Expected bob signin to succeed")
 	}
 
@@ -231,8 +231,10 @@ func TestExpiredCacheIsNotReturned(t *testing.T) {
 	wire := EncodeDataString(map[string]string{"old": "value"})
 	hub.PublishToChannel("cache-expired", "old", wire, `{"old":"value"}`, "")
 
+	defer hub.Close()
 	hub.mu.Lock()
-	hub.channelCache["cache-expired"].ExpiresAt = time.Now().Add(-time.Second)
+	expiredAt := time.Now().Add(-time.Second)
+	hub.channelCache.set("cache-expired", &CachedEvent{ExpiresAt: expiredAt}, expiredAt)
 	hub.mu.Unlock()
 
 	if cache := hub.ChannelInfo("cache-expired").Cache; cache != nil {
@@ -272,5 +274,66 @@ func TestSubscriptionCountWebhook(t *testing.T) {
 		if event.Name == "subscription_count" && event.Channel == "presence-count" {
 			t.Fatal("Unexpected subscription_count webhook for a presence channel")
 		}
+	}
+}
+
+func TestSubscriptionCountUpdatesExistingSubscribers(t *testing.T) {
+	hub := NewAppHub("count-app", nil)
+	t.Cleanup(hub.Close)
+	hub.appSettings = func() (bool, int) { return true, 0 }
+
+	first := testClient("1.1", 8)
+	second := testClient("2.1", 8)
+	for _, client := range []*Client{first, second} {
+		if err := hub.RegisterClient(client); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertCount := func(client *Client, want string) {
+		t.Helper()
+		event := nextEvent(t, client)
+		var data string
+		if err := json.Unmarshal(event.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		if event.Event != "pusher_internal:subscription_count" || data != want {
+			t.Fatalf("got %s %s, want subscription count %s", event.Event, data, want)
+		}
+	}
+	hub.TrySubscribeWithAck(first, "news", nil, func(SubscribeResult) {
+		first.TrySend(MarshalEvent("ack", "news", nil, ""))
+	})
+	if event := nextEvent(t, first); event.Event != "ack" {
+		t.Fatalf("first event = %q, want ack", event.Event)
+	}
+	assertCount(first, `{"subscription_count":1}`)
+
+	hub.TrySubscribeWithAck(second, "news", nil, nil)
+	assertCount(first, `{"subscription_count":2}`)
+	assertCount(second, `{"subscription_count":2}`)
+
+	hub.Unsubscribe(second, "news")
+	assertCount(first, `{"subscription_count":1}`)
+}
+
+func TestCacheEntriesExpireAndEvictOldest(t *testing.T) {
+	now := time.Now()
+	cache := newCacheEntries[string](2)
+	cache.set("old", "old", now.Add(time.Second))
+	cache.set("updated", "first", now.Add(2*time.Second))
+	cache.set("updated", "latest", now.Add(3*time.Second))
+	cache.set("new", "new", now.Add(4*time.Second))
+	if _, ok := cache.get("old", now); ok {
+		t.Fatal("oldest entry was retained after reaching the cache limit")
+	}
+	if got, ok := cache.get("updated", now); !ok || got != "latest" {
+		t.Fatalf("updated cache value = %q, found = %t", got, ok)
+	}
+	if next := cache.expire(now.Add(3 * time.Second)); !next.Equal(now.Add(4 * time.Second)) {
+		t.Fatalf("next expiry = %s", next)
+	}
+	if len(cache.byChannel) != 1 {
+		t.Fatalf("cache still contains expired values: %d entries", len(cache.byChannel))
 	}
 }

@@ -3,8 +3,8 @@ services:
     image: ghcr.io/sadeghpm/kast:latest
     ports:
       - "6001:6001"
-      - "5174:5174"
-      - "9601:9601"
+      - "127.0.0.1:5174:5174"
+      - "127.0.0.1:9601:9601"
     volumes:
-      - ./config.yaml:/app/config.yaml
+      - ./config:/app/config
     restart: unless-stopped

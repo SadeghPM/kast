@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"kast/internal/config"
 )
 
 const (
@@ -31,14 +33,10 @@ const (
 	authUnavailable
 )
 
-type wsAuthResult = authDecision
-
-const (
-	wsAuthOK           = authAllowed
-	wsAuthUnauthorized = authRejected
-	wsAuthLockedOut    = authLockedOut
-	wsAuthUnavailable  = authUnavailable
-)
+type wsTicket struct {
+	expiresAt time.Time
+	tokenDone <-chan struct{}
+}
 
 type authState struct {
 	failures    int
@@ -158,8 +156,7 @@ func (s *Server) clientIP(r *http.Request) string {
 	return peer
 }
 
-func (s *Server) authorizeBearer(r *http.Request) authDecision {
-	token := s.configManager.GetConfig().AdminToken
+func (s *Server) authorizeBearer(r *http.Request, token string) authDecision {
 	if token == "" {
 		return authUnavailable
 	}
@@ -188,7 +185,8 @@ func writeAuthError(w http.ResponseWriter, decision authDecision) bool {
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if writeAuthError(w, s.authorizeBearer(r)) {
+		w.Header().Set("Cache-Control", "no-store")
+		if writeAuthError(w, s.authorizeBearer(r, s.configManager.GetConfig().AdminToken)) {
 			return
 		}
 		next(w, r)
@@ -196,6 +194,11 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	cfg := s.configManager.GetConfig()
+	if writeAuthError(w, s.authorizeBearer(r, cfg.AdminToken)) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -217,41 +220,40 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Too many pending WebSocket tickets", http.StatusTooManyRequests)
 		return
 	}
-	s.tickets[ticket] = now.Add(wsTicketTTL)
+	s.tickets[ticket] = wsTicket{expiresAt: now.Add(wsTicketTTL), tokenDone: cfg.AdminTokenDone()}
 	s.ticketsMu.Unlock()
 
 	writeJSON(w, http.StatusCreated, map[string]any{"ticket": ticket})
 }
 
 func (s *Server) purgeExpiredTicketsLocked(now time.Time) {
-	for ticket, expiry := range s.tickets {
-		if now.After(expiry) {
+	for ticket, pending := range s.tickets {
+		if !now.Before(pending.expiresAt) {
 			delete(s.tickets, ticket)
 		}
 	}
 }
 
-func (s *Server) authorizeWebSocket(r *http.Request) wsAuthResult {
-	token := s.configManager.GetConfig().AdminToken
-	if token == "" {
-		return wsAuthUnavailable
+func (s *Server) authorizeWebSocket(r *http.Request, cfg *config.Config) authDecision {
+	if cfg.AdminToken == "" {
+		return authUnavailable
 	}
 
 	if ticket := r.URL.Query().Get("ticket"); ticket != "" {
 		s.ticketsMu.Lock()
-		expiry, ok := s.tickets[ticket]
+		pending, ok := s.tickets[ticket]
 		if ok {
 			delete(s.tickets, ticket)
 		}
 		s.ticketsMu.Unlock()
-		if ok && time.Now().Before(expiry) {
-			return wsAuthOK
+		if ok && pending.tokenDone == cfg.AdminTokenDone() && time.Now().Before(pending.expiresAt) {
+			return authAllowed
 		}
-		return wsAuthUnauthorized
+		return authRejected
 	}
 
 	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-		return wsAuthUnauthorized
+		return authRejected
 	}
-	return s.authorizeBearer(r)
+	return s.authorizeBearer(r, cfg.AdminToken)
 }

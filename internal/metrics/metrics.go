@@ -17,7 +17,15 @@ var (
 	MessagesPublishedTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "pusher_messages_published_total",
-			Help: "Total number of messages published per app",
+			Help: "Accepted application event publishes per app, counted once per destination channel",
+		},
+		[]string{"app_id"},
+	)
+
+	MessagesEnqueuedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "pusher_messages_enqueued_total",
+			Help: "Channel event frames queued successfully for individual WebSocket clients",
 		},
 		[]string{"app_id"},
 	)
@@ -49,8 +57,19 @@ var (
 	MessagesDroppedTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "pusher_messages_dropped_total",
-			Help: "Total number of messages dropped per app and reason",
+			Help: "Client disconnections caused by failed outbound enqueues, per app and reason",
 		},
 		[]string{"app_id", "reason"},
 	)
 )
+
+func RemoveApp(appID string) {
+	ActiveConnections.DeleteLabelValues(appID)
+	ChannelsActive.DeleteLabelValues(appID)
+	MessagesPublishedTotal.DeleteLabelValues(appID)
+	MessagesEnqueuedTotal.DeleteLabelValues(appID)
+	RestAPIEventsTotal.DeleteLabelValues(appID)
+	labels := prometheus.Labels{"app_id": appID}
+	WebsocketErrorsTotal.DeletePartialMatch(labels)
+	MessagesDroppedTotal.DeletePartialMatch(labels)
+}

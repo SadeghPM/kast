@@ -31,9 +31,9 @@ fi
 
 if [ -t 0 ]; then
   PROMPT_FD=0
-elif exec 3</dev/tty 2>/dev/null; then
+elif { exec 3</dev/tty; } 2>/dev/null; then
   PROMPT_FD=3
-elif [ "${UPDATE_MODE}" -eq 1 ] && [ -f "/opt/kast/config.yaml" ]; then
+elif [ "${UPDATE_MODE}" -eq 1 ] && { [ -f "/opt/kast/config/config.yaml" ] || [ -f "/opt/kast/config.yaml" ]; }; then
   PROMPT_FD=""
 else
   die "This installer requires an interactive terminal."
@@ -59,24 +59,30 @@ INSTALL_DIR="/opt/kast"
 USER="kast"
 GROUP="kast"
 SERVICE_NAME="kast"
-CONFIG_FILE="${INSTALL_DIR}/config.yaml"
+CONFIG_DIR="${INSTALL_DIR}/config"
+CONFIG_FILE="${CONFIG_DIR}/config.yaml"
+UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
-# 3. Stop an existing installation so port checks do not see our own service.
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
-  echo -e "${YELLOW}Stopping the existing ${SERVICE_NAME} service...${NC}"
-  systemctl stop "${SERVICE_NAME}.service"
+# Keep the existing service running while preparing the replacement.
+command -v systemctl >/dev/null 2>&1 || die "systemd is required to install the service."
+SERVICE_WAS_ACTIVE=0
+if systemctl is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
+  SERVICE_WAS_ACTIVE=1
 fi
 
 # 4. Create user and group
 if ! getent group "${GROUP}" >/dev/null 2>&1; then
-  groupadd --system "${GROUP}" 2>/dev/null || true
+  groupadd --system "${GROUP}"
 fi
 if ! getent passwd "${USER}" >/dev/null 2>&1; then
-  useradd --system --gid "${GROUP}" --no-create-home --shell /bin/false "${USER}" 2>/dev/null || true
+  useradd --system --gid "${GROUP}" --no-create-home --shell /bin/false "${USER}"
 fi
 
 # 5. Create directories
-mkdir -p "${INSTALL_DIR}"
+install -d -o root -g root -m 0755 "${INSTALL_DIR}"
+install -d -o "${USER}" -g "${GROUP}" -m 0750 "${CONFIG_DIR}"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 # 6. Download, verify and extract
 echo -e "${YELLOW}Fetching latest release info...${NC}"
@@ -88,9 +94,6 @@ if [ -n "${LATEST_RELEASE_URL}" ]; then
   ASSET_NAME="${LATEST_RELEASE_URL##*/}"
   CHECKSUMS_URL="${LATEST_RELEASE_URL%/*}/checksums.txt"
 
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_DIR:-}"' EXIT
-
   echo -e "${GREEN}Downloading from ${LATEST_RELEASE_URL}...${NC}"
   curl -fL "${LATEST_RELEASE_URL}" -o "${TMP_DIR}/${ASSET_NAME}" || die "Failed to download the release archive."
   echo -e "${YELLOW}Verifying SHA-256 checksum...${NC}"
@@ -100,31 +103,47 @@ if [ -n "${LATEST_RELEASE_URL}" ]; then
   [ -n "${EXPECTED_LINE}" ] || die "checksums.txt has no entry for ${ASSET_NAME}."
   ( cd "${TMP_DIR}" && printf '%s\n' "${EXPECTED_LINE}" | sha256sum -c - ) || die "Checksum verification failed. Refusing to install."
 
-  tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${INSTALL_DIR}"
-  rm -rf "${TMP_DIR}"
-  trap - EXIT
+  tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}" kast
 else
   echo -e "${YELLOW}No release archive found; looking for a locally built binary...${NC}"
   if [ -f "./kast" ]; then
-    install -m 0755 "./kast" "${INSTALL_DIR}/kast"
-  elif [ -f "./pusher-clone" ]; then
-    install -m 0755 "./pusher-clone" "${INSTALL_DIR}/kast"
-  elif [ -f "./pusher-server-go" ]; then
-    install -m 0755 "./pusher-server-go" "${INSTALL_DIR}/kast"
+    install -m 0755 "./kast" "${TMP_DIR}/kast"
   else
     die "kast binary not found. Compile it first with 'go build .'."
   fi
 fi
 
-chmod +x "${INSTALL_DIR}/kast"
+chmod +x "${TMP_DIR}/kast"
 
 # 7. Generate YAML config
 echo ""
 echo -e "${GREEN}--- Configuration ---${NC}"
 
+EXISTING_CONFIG="${CONFIG_FILE}"
+if [ ! -f "${EXISTING_CONFIG}" ] && [ -f "${INSTALL_DIR}/config.yaml" ]; then
+  EXISTING_CONFIG="${INSTALL_DIR}/config.yaml"
+fi
+
+read_yaml_port() {
+  local key=$1 default=$2 path=$3 val
+  if [ ! -f "${path}" ]; then
+    printf '%s' "${default}"
+    return
+  fi
+  val="$(awk -F': *' -v k="${key}" '$1 ~ "^" k "$" {
+    v = $2
+    sub(/[[:space:]]*#.*/, "", v)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    gsub(/^[\"\x27]|[\"\x27]$/, "", v)
+    print v
+    exit
+  }' "${path}")"
+  printf '%s' "${val:-${default}}"
+}
+
 WRITE_CONFIG=1
-if [ -f "${CONFIG_FILE}" ]; then
-  echo -e "${YELLOW}An existing config was found at ${CONFIG_FILE}.${NC}"
+if [ -f "${EXISTING_CONFIG}" ]; then
+  echo -e "${YELLOW}An existing config was found at ${EXISTING_CONFIG}.${NC}"
   if [ "${UPDATE_MODE}" -eq 1 ]; then
     WRITE_CONFIG=0
   else
@@ -132,7 +151,7 @@ if [ -f "${CONFIG_FILE}" ]; then
     echo -e "${CYAN}${BOLD}[?] Overwrite it? A backup will be kept. [y/N]:${NC} "
     read -r -u "${PROMPT_FD}" OVERWRITE
     case "${OVERWRITE}" in
-      y|Y) cp -p "${CONFIG_FILE}" "${CONFIG_FILE}.bak.$(date +%Y%m%d%H%M%S)" ;;
+      y|Y) cp -p "${EXISTING_CONFIG}" "${EXISTING_CONFIG}.bak.$(date +%Y%m%d%H%M%S)" ;;
       *) WRITE_CONFIG=0 ;;
     esac
   fi
@@ -152,18 +171,24 @@ if [ "${WRITE_CONFIG}" -eq 1 ]; then
   }
 
   read_port() {
-    local label=$1 default=$2
+    local label=$1 default=$2 previous=$3
+    shift 3
     local input port
     while true; do
       echo "" >&2
       echo -e "${CYAN}${BOLD}[?] Enter port for ${label} [${default}]:${NC} " >&2
       read -r -u "${PROMPT_FD}" input
       port="${input:-${default}}"
-      if ! [[ "${port}" =~ ^[0-9]+$ ]] || [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
-        echo -e "${RED}Enter a port between 1 and 65535.${NC}" >&2
+      if ! [[ "${port}" =~ ^[0-9]{1,5}$ ]] || [ "${port}" -lt 1024 ] || [ "${port}" -gt 65535 ]; then
+        echo -e "${RED}Enter a port between 1024 and 65535.${NC}" >&2
         continue
       fi
-      if ! check_port "${port}"; then
+      port=$((10#${port}))
+      if [[ " $* " == *" ${port} "* ]]; then
+        echo -e "${RED}Select a different port for each listener.${NC}" >&2
+        continue
+      fi
+      if { [ "${SERVICE_WAS_ACTIVE}" -ne 1 ] || [ "${port}" != "${previous}" ]; } && ! check_port "${port}"; then
         echo -e "${RED}Port ${port} is currently in use.${NC}" >&2
         continue
       fi
@@ -172,11 +197,11 @@ if [ "${WRITE_CONFIG}" -eq 1 ]; then
     done
   }
 
-  PORT="$(read_port "Pusher Clone" "6001")"
+  PORT="$(read_port "Pusher" "6001" "$(read_yaml_port port 6001 "${EXISTING_CONFIG}")")"
   echo -e "${GREEN}Using port ${PORT}.${NC}"
-  METRICS_PORT="$(read_port "Prometheus Metrics" "9601")"
+  METRICS_PORT="$(read_port "Prometheus Metrics" "9601" "$(read_yaml_port metrics_port 9601 "${EXISTING_CONFIG}")" "${PORT}")"
   echo -e "${GREEN}Using metrics port ${METRICS_PORT}.${NC}"
-  DASHBOARD_PORT="$(read_port "Dashboard" "5174")"
+  DASHBOARD_PORT="$(read_port "Dashboard" "5174" "$(read_yaml_port dashboard_port 5174 "${EXISTING_CONFIG}")" "${PORT}" "${METRICS_PORT}")"
   echo -e "${GREEN}Using dashboard port ${DASHBOARD_PORT}.${NC}"
 
   valid_host_url() {
@@ -219,9 +244,7 @@ if [ "${WRITE_CONFIG}" -eq 1 ]; then
   APP_SECRET="$(random_hex 24)"
   ADMIN_TOKEN="$(random_hex 24)"
 
-  CONFIG_TMP="$(mktemp "${INSTALL_DIR}/.config.yaml.XXXXXX")"
-  trap 'rm -f "${CONFIG_TMP:-}"' EXIT
-  cat <<YAMLEOF >"${CONFIG_TMP}"
+  cat <<YAMLEOF >"${TMP_DIR}/config.yaml"
 port: "${PORT}"
 metrics_port: "${METRICS_PORT}"
 dashboard_port: "${DASHBOARD_PORT}"
@@ -232,25 +255,29 @@ apps:
     app_key: "${APP_KEY}"
     app_secret: "${APP_SECRET}"
 YAMLEOF
-  chmod 600 "${CONFIG_TMP}"
-  mv "${CONFIG_TMP}" "${CONFIG_FILE}"
-  trap - EXIT
-
-  echo -e "${GREEN}Configuration saved to ${CONFIG_FILE}${NC}"
 else
-  echo -e "${GREEN}Keeping existing configuration at ${CONFIG_FILE}${NC}"
+  cp "${EXISTING_CONFIG}" "${TMP_DIR}/config.yaml"
+  echo -e "${GREEN}Keeping existing configuration from ${EXISTING_CONFIG}${NC}"
 fi
 
-chown -R "${USER}:${GROUP}" "${INSTALL_DIR}"
-chmod 600 "${CONFIG_FILE}"
+# Validate with the staged binary before changing the running installation.
+command -v runuser >/dev/null 2>&1 || die "runuser is required to validate the release."
+chgrp "${GROUP}" "${TMP_DIR}" "${TMP_DIR}/config.yaml"
+chmod 0750 "${TMP_DIR}"
+chmod 0640 "${TMP_DIR}/config.yaml"
+STAGED_HELP="$(runuser -u "${USER}" -- "${TMP_DIR}/kast" -help 2>&1)"
+if [[ "${STAGED_HELP}" == *-check-config* ]]; then
+  PORTS="$(runuser -u "${USER}" -- "${TMP_DIR}/kast" -check-config -config "${TMP_DIR}/config.yaml")" ||
+    die "The staged Kast binary could not load the configuration."
+  read -r APP_PORT APP_METRICS_PORT APP_DASHBOARD_PORT <<<"${PORTS}"
+else
+  APP_PORT="$(read_yaml_port "port" "6001" "${TMP_DIR}/config.yaml")"
+  APP_METRICS_PORT="$(read_yaml_port "metrics_port" "9601" "${TMP_DIR}/config.yaml")"
+  APP_DASHBOARD_PORT="$(read_yaml_port "dashboard_port" "5174" "${TMP_DIR}/config.yaml")"
+fi
 
 # 8. Create systemd service
-if ! command -v systemctl >/dev/null 2>&1; then
-  die "systemd is required to install the service."
-fi
-
-SERVICE_FILE="$(mktemp)"
-trap 'rm -f "${SERVICE_FILE}"' EXIT
+SERVICE_FILE="${TMP_DIR}/kast.service"
 cat <<SVC_EOF >"${SERVICE_FILE}"
 [Unit]
 Description=Kast Server
@@ -261,7 +288,7 @@ Type=simple
 User=${USER}
 Group=${GROUP}
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=${INSTALL_DIR}/kast
+ExecStart=${INSTALL_DIR}/kast -config ${CONFIG_FILE}
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -271,38 +298,71 @@ PrivateTmp=true
 WantedBy=multi-user.target
 SVC_EOF
 
-install -m 0644 "${SERVICE_FILE}" "/etc/systemd/system/${SERVICE_NAME}.service"
-rm -f "${SERVICE_FILE}"
-trap - EXIT
-
-systemctl daemon-reload
-systemctl enable "${SERVICE_NAME}.service"
-systemctl restart "${SERVICE_NAME}.service"
-sleep 1
-
-if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
-  echo -e "${GREEN}Service ${SERVICE_NAME} is running.${NC}"
-else
-  echo -e "${RED}Service ${SERVICE_NAME} failed to start. Check: journalctl -u ${SERVICE_NAME}${NC}" >&2
-  exit 1
-fi
-
-read_yaml_port() {
-  local key=$1 default=$2 val
-  val="$(awk -F': *' -v k="${key}" '$1 ~ "^" k "$" {
-    v = $2
-    sub(/[[:space:]]*#.*/, "", v)
-    gsub(/^[\"\x27]|[\"\x27]$/, "", v)
-    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-    print v
-    exit
-  }' "${CONFIG_FILE}")"
-  printf '%s' "${val:-${default}}"
+replace_file() {
+  local source=$1 destination=$2 owner=$3 group=$4 mode=$5 staging
+  staging="$(mktemp "${destination}.XXXXXX")" || return 1
+  if ! install -o "${owner}" -g "${group}" -m "${mode}" "${source}" "${staging}" ||
+    ! mv -fT "${staging}" "${destination}"; then
+    rm -f "${staging}"
+    return 1
+  fi
 }
 
-APP_PORT="$(read_yaml_port "port" "6001")"
-APP_METRICS_PORT="$(read_yaml_port "metrics_port" "9601")"
-APP_DASHBOARD_PORT="$(read_yaml_port "dashboard_port" "5174")"
+restore_file() {
+  local destination=$1 saved=$2 owner=$3 group=$4 mode=$5
+  if [ -f "${saved}" ]; then
+    replace_file "${saved}" "${destination}" "${owner}" "${group}" "${mode}"
+  else
+    rm -f "${destination}"
+  fi
+}
+
+rollback() {
+  local status=$?
+  if [ "${status}" -ne 0 ]; then
+    set +e
+    echo -e "${YELLOW}Restoring the previous installation...${NC}" >&2
+    systemctl stop "${SERVICE_NAME}.service"
+    restore_file "${INSTALL_DIR}/kast" "${TMP_DIR}/previous-kast" root root 0755
+    if [ "${CONFIG_REPLACED}" -eq 1 ]; then
+      restore_file "${CONFIG_FILE}" "${TMP_DIR}/previous-config" "${USER}" "${GROUP}" 0600
+    fi
+    restore_file "${UNIT_FILE}" "${TMP_DIR}/previous-unit" root root 0644
+    systemctl daemon-reload
+    if [ "${SERVICE_WAS_ACTIVE}" -eq 1 ]; then
+      systemctl start "${SERVICE_NAME}.service"
+    fi
+  fi
+  rm -rf "${TMP_DIR}"
+}
+
+if [ -f "${INSTALL_DIR}/kast" ]; then cp "${INSTALL_DIR}/kast" "${TMP_DIR}/previous-kast"; fi
+if [ -f "${CONFIG_FILE}" ]; then cp "${CONFIG_FILE}" "${TMP_DIR}/previous-config"; fi
+if [ -f "${UNIT_FILE}" ]; then cp "${UNIT_FILE}" "${TMP_DIR}/previous-unit"; fi
+CONFIG_REPLACED=0
+trap rollback EXIT
+
+replace_file "${TMP_DIR}/kast" "${INSTALL_DIR}/kast" root root 0755
+if [ "${WRITE_CONFIG}" -eq 1 ] || [ "${EXISTING_CONFIG}" != "${CONFIG_FILE}" ]; then
+  replace_file "${TMP_DIR}/config.yaml" "${CONFIG_FILE}" "${USER}" "${GROUP}" 0600
+  CONFIG_REPLACED=1
+fi
+replace_file "${SERVICE_FILE}" "${UNIT_FILE}" root root 0644
+systemctl daemon-reload
+systemctl restart "${SERVICE_NAME}.service"
+
+HEALTHY=0
+for _ in {1..10}; do
+  if systemctl is-active --quiet "${SERVICE_NAME}.service" &&
+    curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${APP_PORT}/health" >/dev/null; then
+    HEALTHY=1
+    break
+  fi
+  sleep 1
+done
+[ "${HEALTHY}" -eq 1 ] || die "Service failed its health check. See journalctl -u ${SERVICE_NAME}."
+systemctl enable "${SERVICE_NAME}.service"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 open_firewall_ports() {
   # Only the Pusher endpoint is public. The dashboard is authenticated but

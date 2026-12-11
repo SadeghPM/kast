@@ -30,7 +30,7 @@ const (
 	// pongs a margin before the read deadline expires. Without it, a client
 	// pinging exactly at 120s races the server's own deadline.
 	readGrace      = 30 * time.Second
-	maxMessageSize = 8192
+	maxMessageSize = 32 * 1024
 
 	// errorCodeApplicationNotFound is the Pusher protocol code for an app
 	// that no longer exists (for example, after it was removed from config).
@@ -220,6 +220,13 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey 
 		return
 	}
 
+	release, ok := s.configManager.AcquireApp(appCfg)
+	if !ok {
+		s.closeWithError(conn, errorCodeApplicationNotFound, "Application does not exist.", protocol)
+		return
+	}
+	defer release()
+
 	appHub := s.globalHub.GetOrCreateAppHub(appCfg.AppID)
 	socketID := generateSocketID()
 
@@ -248,8 +255,12 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request, appKey 
 
 	s.globalHub.Debugger.Notify(appCfg.AppID, "connection", socketID, "", "", "")
 
-	go s.writePump(client)
-	go s.readPump(client, appKey)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		s.writePump(client)
+	}()
+	go s.readPump(client, appKey, writerDone)
 }
 
 // negotiateProtocol validates the protocol query parameter. A missing
@@ -328,13 +339,13 @@ func generateSocketID() string {
 	return fmt.Sprintf("%d.%d", time.Now().Unix(), counter)
 }
 
-func (s *Server) readPump(client *core.Client, appKey string) {
+func (s *Server) readPump(client *core.Client, appKey string, writerDone <-chan struct{}) {
 	defer func() {
-		client.AppHub.UnregisterClient(client)
 		client.Conn.Close()
-
+		client.CloseSend()
+		<-writerDone
 		s.globalHub.Debugger.Notify(client.AppHub.AppID(), "disconnection", client.SocketID, "", "", "")
-
+		client.AppHub.UnregisterClient(client)
 	}()
 
 	client.Conn.SetReadLimit(maxMessageSize)
@@ -345,7 +356,7 @@ func (s *Server) readPump(client *core.Client, appKey string) {
 	})
 
 	for {
-		_, message, err := client.Conn.ReadMessage()
+		messageType, message, err := client.Conn.ReadMessage()
 		if err != nil {
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
@@ -366,6 +377,10 @@ func (s *Server) readPump(client *core.Client, appKey string) {
 				s.globalHub.Debugger.Notify(client.AppHub.AppID(), "connection_error", client.SocketID, "", "WebSocket read error", err.Error())
 			}
 			break
+		}
+		if messageType != websocket.TextMessage {
+			closeWithCode(client.Conn, websocket.CloseUnsupportedData, "WebSocket events must be text frames.")
+			return
 		}
 
 		// Any frame from the client proves the connection is alive. Pusher
@@ -397,19 +412,6 @@ func (s *Server) writePump(client *core.Client) {
 				return
 			}
 
-			n := len(client.Send)
-			for i := 0; i < n; i++ {
-				message, ok := <-client.Send
-				if !ok {
-					client.Conn.WriteMessage(websocket.CloseMessage, []byte{})
-					return
-				}
-				client.Conn.SetWriteDeadline(time.Now().Add(writeWait))
-				if err := client.Conn.WriteMessage(websocket.TextMessage, message); err != nil {
-					metrics.WebsocketErrorsTotal.WithLabelValues(client.AppHub.AppID(), "write").Inc()
-					return
-				}
-			}
 		case <-ticker.C:
 			client.Conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := client.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
@@ -558,18 +560,6 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 				json.RawMessage(`"{}"`),
 				"",
 			))
-			// Subscription counts are an opt-in app setting on Pusher. When
-			// enabled, the count is pushed after the subscription succeeds.
-			if appCfg.SubscriptionCount {
-				client.TrySend(core.MarshalEvent(
-					"pusher_internal:subscription_count",
-					subData.Channel,
-					core.EncodeDataString(map[string]any{
-						"subscription_count": result.SubscriptionCount,
-					}),
-					"",
-				))
-			}
 		}
 
 		// Cache channels deliver their last event, or a cache miss, directly
@@ -690,8 +680,9 @@ func (s *Server) handleUnsubscribe(client *core.Client, event PusherEvent) {
 			s.sendError(client, 0, "Invalid channel name.")
 			return
 		}
-		client.AppHub.Unsubscribe(client, unsubData.Channel)
-
+		if client.AppHub.Unsubscribe(client, unsubData.Channel) {
+			s.globalHub.Debugger.Notify(client.AppHub.AppID(), "unsubscription", client.SocketID, unsubData.Channel, "", "")
+		}
 	}
 }
 
@@ -735,22 +726,25 @@ func (s *Server) handleSignin(client *core.Client, event PusherEvent, appKey str
 	}
 
 	watchlist, truncated := normalizeWatchlist(data.Watchlist)
-	status, ok := client.AppHub.SignIn(client, userID, json.RawMessage(signin.UserData), watchlist)
-	if !ok {
-		s.sendError(client, errorCodeUnauthorized, "Connection is already associated with a different user.")
-		return
-	}
-
-	client.TrySend(core.MarshalEvent(
+	success := core.MarshalEvent(
 		"pusher:signin_success",
 		"",
 		core.EncodeDataString(map[string]string{"user_data": signin.UserData}),
 		"",
-	))
-
-	s.sendWatchlistStatus(client, status)
-	if truncated {
-		s.sendError(client, errorCodeWatchlistLimit, "Watchlist limit exceeded. Only the first 100 user IDs are accepted.")
+	)
+	_, ok := client.AppHub.SignIn(client, userID, json.RawMessage(signin.UserData), watchlist, func(status core.WatchlistStatus) {
+		client.TrySend(success)
+		s.sendWatchlistStatus(client, status)
+		if truncated {
+			client.TrySend(core.MarshalEvent("pusher:error", "", core.EncodeDataString(map[string]any{
+				"code":     errorCodeWatchlistLimit,
+				"message":  "Watchlist limit exceeded. Only the first 100 user IDs are accepted.",
+				"user_ids": watchlist,
+			}), ""))
+		}
+	})
+	if !ok {
+		s.sendError(client, errorCodeUnauthorized, "Connection is already associated with a different user.")
 	}
 }
 
@@ -758,6 +752,10 @@ func (s *Server) handleSignin(client *core.Client, event PusherEvent, appKey str
 // duplicates and invalid IDs. It reports whether the supplied list exceeded
 // the official 100-entry limit.
 func normalizeWatchlist(raw []json.RawMessage) ([]string, bool) {
+	truncated := len(raw) > core.MaxWatchlistSize
+	if truncated {
+		raw = raw[:core.MaxWatchlistSize]
+	}
 	watchlist := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
 
@@ -773,10 +771,6 @@ func normalizeWatchlist(raw []json.RawMessage) ([]string, bool) {
 		watchlist = append(watchlist, id)
 	}
 
-	truncated := len(raw) > core.MaxWatchlistSize
-	if len(watchlist) > core.MaxWatchlistSize {
-		watchlist = watchlist[:core.MaxWatchlistSize]
-	}
 	return watchlist, truncated
 }
 
@@ -856,13 +850,16 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 		member, isSubscribed := client.AppHub.IsSubscribed(client, channelName)
 
 		if isSubscribed {
-			s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
-
 			userID := ""
 			if isPresence && member != nil {
 				userID = member.UserID
 			}
 			dataStr := webhookDataString(event.Data)
+			if len(dataStr) > core.MaxEventDataBytes {
+				s.sendError(client, 0, "Event message over 10k.")
+				return
+			}
+			s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
 			wireData := event.Data
 			if len(event.Data) > 0 {
 				if encoded, err := json.Marshal(dataStr); err == nil {
@@ -870,6 +867,7 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 				}
 			}
 			payload := core.MarshalEvent(event.Event, channelName, wireData, userID)
+			metrics.MessagesPublishedTotal.WithLabelValues(client.AppHub.AppID()).Inc()
 			client.AppHub.BroadcastToChannel(channelName, payload, client.SocketID)
 			client.AppHub.DispatchWebhook([]core.WebhookEvent{
 				{

@@ -2,8 +2,9 @@ version: 2
 project_name: kast
 
 builds:
-  - main: ./main.go
+  - main: .
     binary: kast
+    env: [CGO_ENABLED=0]
     goos:
       - linux
     goarch:
@@ -16,7 +17,6 @@ archives:
       {{ .ProjectName }}_
       {{- title .Os }}_
       {{- if eq .Arch "amd64" }}x86_64
-      {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
 
 checksum:

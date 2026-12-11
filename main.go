@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -36,6 +38,11 @@ func newRootMux(wsServer *ws.Server, restAPI *api.API, manager *config.Manager) 
 	// serving it already proves the server works — and reports how many
 	// tenants are loaded so monitoring can alert on a degenerate config.
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"status":     "ok",
@@ -190,16 +197,36 @@ func watchConfig(ctx context.Context, configPath string, manager *config.Manager
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to the YAML configuration file")
 	allowLocalWebhooks := flag.Bool("allow-local-webhooks", false, "allow webhook delivery to loopback addresses")
+	dashboardBind := flag.String("dashboard-bind", "127.0.0.1", "address to bind the dashboard listener")
+	metricsBind := flag.String("metrics-bind", "127.0.0.1", "address to bind the metrics listener")
+	checkConfig := flag.Bool("check-config", false, "validate the configuration and print the three listener ports")
 	flag.Parse()
 	config.AllowLoopbackWebhooks = *allowLocalWebhooks
+	if *checkConfig {
+		manager, err := config.NewManager(*configPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		cfg := manager.GetConfig()
+		fmt.Println(cfg.Port, cfg.MetricsPort, cfg.DashboardPort)
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	manager, err := config.NewManager(*configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to load configuration: %v\n", err)
+	if err := run(ctx, *configPath, *dashboardBind, *metricsBind); err != nil {
+		slog.Error("Kast stopped", "error", err)
 		os.Exit(1)
+	}
+}
+
+func run(parent context.Context, configPath, dashboardBind, metricsBind string) error {
+	ctx, stop := context.WithCancel(parent)
+	defer stop()
+	manager, err := config.NewManager(configPath)
+	if err != nil {
+		return err
 	}
 
 	cfg := manager.GetConfig()
@@ -226,76 +253,77 @@ func main() {
 		return app.SubscriptionCount, app.MaxConnections
 	})
 
-	go watchConfig(ctx, *configPath, manager, globalHub, logLevel)
-
-	dashServer := dashboard.NewServer(debugObserver, manager, globalHub)
-	var dashWG sync.WaitGroup
-	dashWG.Add(1)
-	go func() {
-		defer dashWG.Done()
-		dashServer.Start(ctx)
-	}()
-
-	wsServer := ws.NewServer(globalHub, manager)
-	restAPI := api.NewAPI(globalHub, manager)
-
-	mux := newRootMux(wsServer, restAPI, manager)
-
-	// Start Prometheus metrics server on a separate port
+	dashboardHandler, err := dashboard.NewServer(debugObserver, manager, globalHub).Handler()
+	if err != nil {
+		return fmt.Errorf("load dashboard assets: %w", err)
+	}
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("/metrics", promhttp.Handler())
-	metricsAddr := fmt.Sprintf(":%s", cfg.MetricsPort)
-	slog.Info("Starting Prometheus metrics server", "addr", metricsAddr)
+	mainMux := newRootMux(ws.NewServer(globalHub, manager), api.NewAPI(globalHub, manager), manager)
 
-	metricsSrv := &http.Server{
-		Addr:              metricsAddr,
-		Handler:           metricsMux,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+	endpoints := []struct {
+		name    string
+		addr    string
+		handler http.Handler
+	}{
+		{"Pusher", net.JoinHostPort("", cfg.Port), mainMux},
+		{"metrics", net.JoinHostPort(metricsBind, cfg.MetricsPort), metricsMux},
+		{"dashboard", net.JoinHostPort(dashboardBind, cfg.DashboardPort), dashboardHandler},
 	}
-	go func() {
-		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("Metrics ListenAndServe failed", "error", err)
-			stop()
+
+	listeners := make([]net.Listener, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		listener, err := net.Listen("tcp", endpoint.addr)
+		if err != nil {
+			return fmt.Errorf("listen for %s on %s: %w", endpoint.name, endpoint.addr, err)
 		}
-	}()
-
-	addr := fmt.Sprintf(":%s", cfg.Port)
-	slog.Info("Starting Multi-Tenant Pusher clone server", "addr", addr)
-
-	mainSrv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		defer listener.Close()
+		listeners = append(listeners, listener)
 	}
-	go func() {
-		if err := mainSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("ListenAndServe failed", "error", err)
-			stop()
-		}
-	}()
 
-	// Block until shutdown signal
-	<-ctx.Done()
-	slog.Info("Shutting down servers...")
+	servers := make([]*http.Server, 0, len(endpoints))
+	serverErrors := make(chan error, len(endpoints))
+	for i, endpoint := range endpoints {
+		server := &http.Server{
+			Handler:           endpoint.handler,
+			BaseContext:       func(net.Listener) context.Context { return ctx },
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		servers = append(servers, server)
+		listener := listeners[i]
+		slog.Info("Server listening", "service", endpoint.name, "addr", listener.Addr())
+		go func() {
+			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErrors <- fmt.Errorf("%s server: %w", endpoint.name, err)
+			}
+		}()
+	}
+	go watchConfig(ctx, configPath, manager, globalHub, logLevel)
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-serverErrors:
+	}
+	stop()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	if err := mainSrv.Shutdown(shutdownCtx); err != nil {
-		slog.Error("Main server shutdown error", "error", err)
+	var shutdown sync.WaitGroup
+	for i, server := range servers {
+		shutdown.Add(1)
+		go func() {
+			defer shutdown.Done()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				slog.Error("Server shutdown failed", "service", endpoints[i].name, "error", err)
+			}
+		}()
 	}
-	if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
-		slog.Error("Metrics server shutdown error", "error", err)
-	}
-
-	globalHub.Close()
+	shutdown.Wait()
+	globalHub.Close(shutdownCtx)
 	webhookDispatcher.Shutdown(shutdownCtx)
-	dashWG.Wait()
-
-	slog.Info("All servers stopped gracefully")
+	return serveErr
 }

@@ -76,7 +76,7 @@ func addSubscriber(t *testing.T, hub *core.AppHub, socketID, channel string, mem
 
 	client := &core.Client{SocketID: socketID, Send: make(chan []byte, 8)}
 	hub.RegisterClient(client)
-	if _, accepted := hub.TrySubscribe(client, channel, member); !accepted {
+	if _, accepted := hub.TrySubscribeWithAck(client, channel, member, nil); !accepted {
 		t.Fatalf("Failed to subscribe %s to %s", socketID, channel)
 	}
 	return client
@@ -362,7 +362,7 @@ func TestTerminateUserConnectionsEndpoint(t *testing.T) {
 
 	client := &core.Client{SocketID: "1.1", Send: make(chan []byte, 4)}
 	hub.RegisterClient(client)
-	if _, ok := hub.SignIn(client, "alice", json.RawMessage(`{"id":"alice"}`), nil); !ok {
+	if _, ok := hub.SignIn(client, "alice", json.RawMessage(`{"id":"alice"}`), nil, nil); !ok {
 		t.Fatal("Failed to sign in alice")
 	}
 

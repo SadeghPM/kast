@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,6 +15,7 @@ type DebugEvent struct {
 	Channel  string    `json:"channel"`   // Optional
 	Event    string    `json:"event"`     // Optional, for api_message or client_event
 	Data     string    `json:"data"`      // Optional, payload data
+	Dropped  uint64    `json:"dropped,omitempty"`
 	Time     time.Time `json:"time"`
 }
 
@@ -22,13 +24,13 @@ type DebugEvent struct {
 // the app a dashboard is actually watching.
 type Observer struct {
 	mu          sync.RWMutex
-	subscribers map[string]map[chan DebugEvent]struct{}
+	subscribers map[string]map[chan DebugEvent]*atomic.Uint64
 }
 
 // NewObserver creates a new Observer.
 func NewObserver() *Observer {
 	return &Observer{
-		subscribers: make(map[string]map[chan DebugEvent]struct{}),
+		subscribers: make(map[string]map[chan DebugEvent]*atomic.Uint64),
 	}
 }
 
@@ -40,13 +42,19 @@ func (o *Observer) Notify(event DebugEvent) {
 
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	for ch := range o.subscribers[event.AppID] {
+	for ch, dropped := range o.subscribers[event.AppID] {
+		if count := dropped.Swap(0); count > 0 {
+			select {
+			case ch <- DebugEvent{AppID: event.AppID, Type: "stream_gap", Dropped: count, Time: event.Time}:
+			default:
+				dropped.Add(count + 1)
+				continue
+			}
+		}
 		select {
 		case ch <- event:
 		default:
-			// Subscriber channel is full, drop the event to prevent blocking.
-			// The buffer now only contains events for this app, so a noisy
-			// neighbour can no longer starve it.
+			dropped.Add(1)
 		}
 	}
 }
@@ -57,9 +65,9 @@ func (o *Observer) Subscribe(appID string) chan DebugEvent {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.subscribers[appID] == nil {
-		o.subscribers[appID] = make(map[chan DebugEvent]struct{})
+		o.subscribers[appID] = make(map[chan DebugEvent]*atomic.Uint64)
 	}
-	o.subscribers[appID][ch] = struct{}{}
+	o.subscribers[appID][ch] = new(atomic.Uint64)
 	return ch
 }
 
