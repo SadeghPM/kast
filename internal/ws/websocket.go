@@ -487,110 +487,118 @@ func (s *Server) handleSubscribe(client *core.Client, event PusherEvent, appKey 
 		if !s.verifySubscriptionSignature(client, subData, appSecret, appKey, isPresence) {
 			return
 		}
-
 		if isPresence {
-			signedInID, rawUserData := client.AppHub.SignedInUser(client)
-
-			userID := ""
-			userInfo := json.RawMessage(nil)
-
-			if subData.ChannelData == "" {
-				// Official clients allow a signed-in user to join a presence
-				// channel with an authorization response that omits
-				// channel_data. The user authentication object then supplies
-				// both the member id and user_info.
-				if signedInID == "" {
-					s.sendError(client, errorCodeUnauthorized, "Presence channels require channel_data or a signed-in user.")
-					return
-				}
-				userID = signedInID
-			} else {
-				if len(subData.ChannelData) > core.MaxPresenceChannelDataBytes {
-					s.sendError(client, errorCodeUnauthorized, "channel_data is too large.")
-					return
-				}
-
-				var presenceData ChannelData
-				if err := json.Unmarshal([]byte(subData.ChannelData), &presenceData); err != nil || presenceData.UserID == "" {
-					s.sendError(client, errorCodeUnauthorized, "Invalid channel_data for presence channel.")
-					return
-				}
-				if len(presenceData.UserID) > core.MaxPresenceUserIDLength {
-					s.sendError(client, errorCodeUnauthorized, "Presence user_id is too long.")
-					return
-				}
-				if len(presenceData.UserInfo) > core.MaxPresenceUserInfoBytes {
-					s.sendError(client, errorCodeUnauthorized, "Presence user_info is too large.")
-					return
-				}
-				userID = presenceData.UserID
-				userInfo = presenceData.UserInfo
-			}
-
-			if len(userInfo) == 0 && signedInID != "" && signedInID == userID {
-				// A signed-in user's user_data.user_info is shared with the
-				// presence channels they join when channel_data omits it.
-				// Supplying user_info in channel_data overrides it.
-				var signinUser SigninUserData
-				if err := json.Unmarshal(rawUserData, &signinUser); err == nil {
-					userInfo = signinUser.UserInfo
-				}
-			}
-			if len(userInfo) > core.MaxPresenceUserInfoBytes {
-				s.sendError(client, errorCodeUnauthorized, "Presence user_info is too large.")
+			var ok bool
+			member, ok = s.resolvePresenceMember(client, subData.ChannelData)
+			if !ok {
 				return
 			}
-
-			// Presence size is enforced atomically in TrySubscribe, which
-			// counts distinct user IDs rather than connections.
-
-			member = &core.ChannelMember{
-				UserID:   userID,
-				UserInfo: userInfo,
-			}
 		}
 	}
 
-	ack := func(result core.SubscribeResult) {
-		if isPresence {
-			s.sendPresenceSubscriptionSuccess(client, subData.Channel, result.Members)
-		} else {
-			client.TrySend(core.MarshalEvent(
-				"pusher_internal:subscription_succeeded",
-				subData.Channel,
-				json.RawMessage(`"{}"`),
-				"",
-			))
-		}
-
-		// Cache channels deliver their last event, or a cache miss, directly
-		// to the newly subscribed connection after the subscription ack.
-		if core.IsCacheChannel(subData.Channel) {
-			if result.Cache != nil {
-				client.TrySend(core.MarshalEvent(
-					result.Cache.EventName,
-					subData.Channel,
-					result.Cache.WireData,
-					"",
-				))
-			} else {
-				client.TrySend(core.MarshalEvent(
-					"pusher:cache_miss",
-					subData.Channel,
-					json.RawMessage(`"{}"`),
-					"",
-				))
-			}
-		}
-	}
-
-	_, accepted := client.AppHub.TrySubscribeWithAck(client, subData.Channel, member, ack)
-	if !accepted {
+	ack := s.buildSubscriptionAck(client, subData.Channel, isPresence)
+	if _, accepted := client.AppHub.TrySubscribeWithAck(client, subData.Channel, member, ack); !accepted {
 		s.sendError(client, errorCodeOverCapacity, "Presence channel is full.")
 		return
 	}
 
 	s.globalHub.Debugger.Notify(client.AppHub.AppID(), "subscription", client.SocketID, subData.Channel, "", "")
+}
+
+// resolvePresenceMember builds the presence member from channel_data and the
+// signed-in user. It sends a protocol error and returns false when the data is
+// invalid. Presence size is enforced atomically in TrySubscribeWithAck, which
+// counts distinct user IDs rather than connections.
+func (s *Server) resolvePresenceMember(client *core.Client, channelData string) (*core.ChannelMember, bool) {
+	signedInID, rawUserData := client.AppHub.SignedInUser(client)
+
+	var userID string
+	var userInfo json.RawMessage
+
+	if channelData == "" {
+		// Official clients allow a signed-in user to join a presence channel
+		// with an authorization response that omits channel_data. The user
+		// authentication object then supplies both the member id and user_info.
+		if signedInID == "" {
+			s.sendError(client, errorCodeUnauthorized, "Presence channels require channel_data or a signed-in user.")
+			return nil, false
+		}
+		userID = signedInID
+	} else {
+		if len(channelData) > core.MaxPresenceChannelDataBytes {
+			s.sendError(client, errorCodeUnauthorized, "channel_data is too large.")
+			return nil, false
+		}
+
+		var presenceData ChannelData
+		if err := json.Unmarshal([]byte(channelData), &presenceData); err != nil || presenceData.UserID == "" {
+			s.sendError(client, errorCodeUnauthorized, "Invalid channel_data for presence channel.")
+			return nil, false
+		}
+		if len(presenceData.UserID) > core.MaxPresenceUserIDLength {
+			s.sendError(client, errorCodeUnauthorized, "Presence user_id is too long.")
+			return nil, false
+		}
+		if len(presenceData.UserInfo) > core.MaxPresenceUserInfoBytes {
+			s.sendError(client, errorCodeUnauthorized, "Presence user_info is too large.")
+			return nil, false
+		}
+		userID = presenceData.UserID
+		userInfo = presenceData.UserInfo
+	}
+
+	if len(userInfo) == 0 && signedInID != "" && signedInID == userID {
+		// A signed-in user's user_data.user_info is shared with the presence
+		// channels they join when channel_data omits it. Supplying user_info in
+		// channel_data overrides it.
+		var signinUser SigninUserData
+		if err := json.Unmarshal(rawUserData, &signinUser); err == nil {
+			userInfo = signinUser.UserInfo
+		}
+	}
+	if len(userInfo) > core.MaxPresenceUserInfoBytes {
+		s.sendError(client, errorCodeUnauthorized, "Presence user_info is too large.")
+		return nil, false
+	}
+
+	return &core.ChannelMember{UserID: userID, UserInfo: userInfo}, true
+}
+
+// buildSubscriptionAck returns the callback that queues the subscription ack.
+// Cache channels deliver their last event, or a cache miss, directly to the
+// newly subscribed connection after the subscription ack.
+func (s *Server) buildSubscriptionAck(client *core.Client, channel string, isPresence bool) func(core.SubscribeResult) {
+	return func(result core.SubscribeResult) {
+		if isPresence {
+			s.sendPresenceSubscriptionSuccess(client, channel, result.Members)
+		} else {
+			client.TrySend(core.MarshalEvent(
+				"pusher_internal:subscription_succeeded",
+				channel,
+				json.RawMessage(`"{}"`),
+				"",
+			))
+		}
+
+		if !core.IsCacheChannel(channel) {
+			return
+		}
+		if result.Cache != nil {
+			client.TrySend(core.MarshalEvent(
+				result.Cache.EventName,
+				channel,
+				result.Cache.WireData,
+				"",
+			))
+			return
+		}
+		client.TrySend(core.MarshalEvent(
+			"pusher:cache_miss",
+			channel,
+			json.RawMessage(`"{}"`),
+			"",
+		))
+	}
 }
 
 func (s *Server) verifySubscriptionSignature(client *core.Client, subData PusherSubscribeData, appSecret, appKey string, isPresence bool) bool {

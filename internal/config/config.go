@@ -182,32 +182,33 @@ func NewManager(filename string) (*Manager, error) {
 	return m, nil
 }
 
+func (c *Config) applyPortDefaults() {
+	if c.Port == "" {
+		c.Port = "6001"
+	}
+	if c.MetricsPort == "" {
+		c.MetricsPort = "9601"
+	}
+	if c.DashboardPort == "" {
+		c.DashboardPort = "5174"
+	}
+}
+
 func NewManagerFromConfig(cfg *Config) *Manager {
 	if cfg == nil {
 		cfg = &Config{}
 	}
 	m := &Manager{config: cloneConfig(cfg)}
 	m.config.adminTokenDone = make(chan struct{})
-	if m.config.Port == "" {
-		m.config.Port = "6001"
-	}
-	if m.config.MetricsPort == "" {
-		m.config.MetricsPort = "9601"
-	}
-	if m.config.DashboardPort == "" {
-		m.config.DashboardPort = "5174"
-	}
+	m.config.applyPortDefaults()
 	if host, err := normalizeHost(m.config.Host, m.config.Port); err == nil {
 		m.config.Host = host
 	}
 	// Callers of this constructor are expected to provide an already-validated
 	// config, but normalize the fields that affect authentication so behavior
-	// matches configs loaded from disk.
-	m.config.AdminToken = strings.TrimSpace(m.config.AdminToken)
-	m.config.TrustedProxies = normalizeStrings(m.config.TrustedProxies)
-	if trustedProxies, err := parseTrustedProxies(m.config.TrustedProxies); err == nil {
-		m.config.trustedProxyNets = trustedProxies
-	}
+	// matches configs loaded from disk. Validation errors are ignored here.
+	_ = m.config.normalizeAdminToken()
+	_ = m.config.normalizeTrustedProxies()
 	m.buildMaps()
 	return m
 }
@@ -282,25 +283,12 @@ func validateConfig(cfg *Config) error {
 	// Trim credentials and URLs before validating so the stored values match
 	// exactly what was checked (the dashboard and HTTP client never see the
 	// surrounding whitespace).
-	rawToken := cfg.AdminToken
-	cfg.AdminToken = strings.TrimSpace(rawToken)
-	// An empty token leaves the dashboard disabled (its handlers return 503),
-	// but a token that was present and only whitespace is a configuration
-	// error rather than a request to disable the dashboard.
-	if cfg.AdminToken == "" {
-		if rawToken != "" {
-			return fmt.Errorf("admin_token must not be only whitespace")
-		}
-	} else if err := ValidateAdminToken(cfg.AdminToken); err != nil {
+	if err := cfg.normalizeAdminToken(); err != nil {
 		return err
 	}
-
-	cfg.TrustedProxies = normalizeStrings(cfg.TrustedProxies)
-	trustedProxies, err := parseTrustedProxies(cfg.TrustedProxies)
-	if err != nil {
+	if err := cfg.normalizeTrustedProxies(); err != nil {
 		return err
 	}
-	cfg.trustedProxyNets = trustedProxies
 
 	webhookAllowlist, err := NormalizeWebhookAllowlist(cfg.WebhookAllowlist)
 	if err != nil {
@@ -357,6 +345,34 @@ func validateConfig(cfg *Config) error {
 	return nil
 }
 
+// normalizeAdminToken trims and validates the admin token. An empty token
+// leaves the dashboard disabled (its handlers return 503), but a token that
+// was present and only whitespace is a configuration error rather than a
+// request to disable the dashboard.
+func (c *Config) normalizeAdminToken() error {
+	rawToken := c.AdminToken
+	c.AdminToken = strings.TrimSpace(rawToken)
+	if c.AdminToken == "" {
+		if rawToken != "" {
+			return fmt.Errorf("admin_token must not be only whitespace")
+		}
+		return nil
+	}
+	return ValidateAdminToken(c.AdminToken)
+}
+
+// normalizeTrustedProxies trims the configured entries and compiles them into
+// networks used for proxy checks.
+func (c *Config) normalizeTrustedProxies() error {
+	c.TrustedProxies = normalizeStrings(c.TrustedProxies)
+	trustedProxies, err := parseTrustedProxies(c.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	c.trustedProxyNets = trustedProxies
+	return nil
+}
+
 func isExampleCredential(value string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "replace_with_")
 }
@@ -392,15 +408,7 @@ func (m *Manager) loadConfigBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("failed to parse config file %q: %w", m.filename, err)
 	}
 
-	if cfg.Port == "" {
-		cfg.Port = "6001"
-	}
-	if cfg.MetricsPort == "" {
-		cfg.MetricsPort = "9601"
-	}
-	if cfg.DashboardPort == "" {
-		cfg.DashboardPort = "5174"
-	}
+	cfg.applyPortDefaults()
 
 	host, err := normalizeHost(cfg.Host, cfg.Port)
 	if err != nil {

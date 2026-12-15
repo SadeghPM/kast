@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -50,48 +49,31 @@ func newRootMux(wsServer *ws.Server, restAPI *api.API, manager *config.Manager) 
 		})
 	})
 
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
+	// WebSocket endpoint for clients.
+	// URL example: /app/app-key?protocol=7&client=js&version=7.0.3&flash=false
+	mux.HandleFunc("/app/{appKey}", func(w http.ResponseWriter, r *http.Request) {
+		wsServer.HandleWebSocket(w, r, r.PathValue("appKey"))
+	})
 
-		// WebSocket endpoint for clients
-		// URL example: /app/app-key?protocol=7&client=js&version=7.0.3&flash=false
-		if strings.HasPrefix(path, "/app/") {
-			// Extract appKey
-			appKey := strings.TrimPrefix(path, "/app/")
-			wsServer.HandleWebSocket(w, r, appKey)
-			return
-		}
-
-		// REST API endpoints for backends (Laravel, official Pusher server
-		// libraries, etc.). URLs are of the form /apps/{app_id}/...
-		if strings.HasPrefix(path, "/apps/") {
-			parts := strings.Split(strings.TrimPrefix(path, "/apps/"), "/")
-			if len(parts) >= 2 {
-				appID := parts[0]
-				switch {
-				case len(parts) == 2 && parts[1] == "events":
-					restAPI.HandleEvents(w, r, appID)
-					return
-				case len(parts) == 2 && parts[1] == "batch_events":
-					restAPI.HandleBatchEvents(w, r, appID)
-					return
-				case len(parts) == 2 && parts[1] == "channels":
-					restAPI.HandleChannels(w, r, appID)
-					return
-				case len(parts) == 3 && parts[1] == "channels":
-					restAPI.HandleChannel(w, r, appID, parts[2])
-					return
-				case len(parts) == 4 && parts[1] == "channels" && parts[3] == "users":
-					restAPI.HandleChannelUsers(w, r, appID, parts[2])
-					return
-				case len(parts) == 4 && parts[1] == "users" && parts[3] == "terminate_connections":
-					restAPI.HandleTerminateUserConnections(w, r, appID, parts[2])
-					return
-				}
-			}
-		}
-
-		http.NotFound(w, r)
+	// REST API endpoints for backends (Laravel, official Pusher server
+	// libraries, etc.). URLs are of the form /apps/{app_id}/...
+	mux.HandleFunc("/apps/{appID}/events", func(w http.ResponseWriter, r *http.Request) {
+		restAPI.HandleEvents(w, r, r.PathValue("appID"))
+	})
+	mux.HandleFunc("/apps/{appID}/batch_events", func(w http.ResponseWriter, r *http.Request) {
+		restAPI.HandleBatchEvents(w, r, r.PathValue("appID"))
+	})
+	mux.HandleFunc("/apps/{appID}/channels", func(w http.ResponseWriter, r *http.Request) {
+		restAPI.HandleChannels(w, r, r.PathValue("appID"))
+	})
+	mux.HandleFunc("/apps/{appID}/channels/{channel}", func(w http.ResponseWriter, r *http.Request) {
+		restAPI.HandleChannel(w, r, r.PathValue("appID"), r.PathValue("channel"))
+	})
+	mux.HandleFunc("/apps/{appID}/channels/{channel}/users", func(w http.ResponseWriter, r *http.Request) {
+		restAPI.HandleChannelUsers(w, r, r.PathValue("appID"), r.PathValue("channel"))
+	})
+	mux.HandleFunc("/apps/{appID}/users/{userID}/terminate_connections", func(w http.ResponseWriter, r *http.Request) {
+		restAPI.HandleTerminateUserConnections(w, r, r.PathValue("appID"), r.PathValue("userID"))
 	})
 
 	return mux
@@ -138,27 +120,23 @@ func watchConfig(ctx context.Context, configPath string, manager *config.Manager
 		}
 	}
 
+	reloadC := make(chan struct{}, 1)
 	var reloadTimer *time.Timer
-	var reloadC <-chan time.Time
 	defer func() {
 		if reloadTimer != nil {
 			reloadTimer.Stop()
 		}
 	}()
 	scheduleReload := func() {
-		if reloadTimer == nil {
-			reloadTimer = time.NewTimer(200 * time.Millisecond)
-			reloadC = reloadTimer.C
-			return
+		if reloadTimer != nil {
+			reloadTimer.Stop()
 		}
-		if !reloadTimer.Stop() {
+		reloadTimer = time.AfterFunc(200*time.Millisecond, func() {
 			select {
-			case <-reloadTimer.C:
+			case reloadC <- struct{}{}:
 			default:
 			}
-		}
-		reloadTimer.Reset(200 * time.Millisecond)
-		reloadC = reloadTimer.C
+		})
 	}
 
 	for {
@@ -176,7 +154,6 @@ func watchConfig(ctx context.Context, configPath string, manager *config.Manager
 				scheduleReload()
 			}
 		case <-reloadC:
-			reloadC = nil
 			slog.Info("Detected config change, auto-reloading configuration", "filename", configPath)
 			if err := manager.ReloadWithHook(func(previous, next []config.AppConfig) {
 				reconcileAppHubs(globalHub, previous, next)

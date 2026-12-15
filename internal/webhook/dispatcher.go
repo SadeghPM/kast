@@ -99,12 +99,6 @@ func NewDispatcher(manager *config.Manager, debugger core.DebugNotifier) *Dispat
 	}
 }
 
-// newSafeClient builds a client with the default webhook policy. It is kept
-// for callers that only need the built-in blocked ranges.
-func newSafeClient() *http.Client {
-	return newSafeClientForManager(nil)
-}
-
 // newSafeClientForManager builds an HTTP client that cannot be used for blind
 // SSRF: redirects are not followed, and every dial re-resolves the destination
 // and applies the configured webhook policy. Only addresses that are public or
@@ -316,13 +310,19 @@ func (d *Dispatcher) webhookConfigured(task webhookTask) bool {
 	return app != nil && app.Done() == task.appDone && slices.Contains(app.Webhooks, task.url)
 }
 
+// notifyWebhookError sends a debug event when a dashboard is watching the app
+// and the task still matches the current webhook configuration.
+func (d *Dispatcher) notifyWebhookError(task webhookTask, message, detail string) {
+	if d.Debugger.HasSubscribers(task.appID) && d.webhookConfigured(task) {
+		d.Debugger.Notify(task.appID, "webhook_error", "", "", message, detail)
+	}
+}
+
 func (d *Dispatcher) sendWebhookAttempt(task webhookTask, finalAttempt bool) (retry bool, ok bool) {
 	req, err := http.NewRequestWithContext(d.ctx, http.MethodPost, task.url, bytes.NewReader(task.delivery.body))
 	if err != nil {
 		slog.Error("Failed to create webhook request", "error", err, "url", task.url, "app_id", task.appID)
-		if d.Debugger.HasSubscribers(task.appID) && d.webhookConfigured(task) {
-			d.Debugger.Notify(task.appID, "webhook_error", "", "", "Failed to create webhook request", fmt.Sprintf("URL: %s, Error: %s", task.url, err.Error()))
-		}
+		d.notifyWebhookError(task, "Failed to create webhook request", fmt.Sprintf("URL: %s, Error: %s", task.url, err.Error()))
 		return false, false
 	}
 
@@ -334,9 +334,7 @@ func (d *Dispatcher) sendWebhookAttempt(task webhookTask, finalAttempt bool) (re
 	if err != nil {
 		if finalAttempt {
 			slog.Error("Failed to send webhook", "error", err, "url", task.url, "app_id", task.appID)
-			if d.Debugger.HasSubscribers(task.appID) && d.webhookConfigured(task) {
-				d.Debugger.Notify(task.appID, "webhook_error", "", "", "Failed to send webhook", fmt.Sprintf("URL: %s, Error: %s", task.url, err.Error()))
-			}
+			d.notifyWebhookError(task, "Failed to send webhook", fmt.Sprintf("URL: %s, Error: %s", task.url, err.Error()))
 		}
 		return true, false
 	}
@@ -355,9 +353,7 @@ func (d *Dispatcher) sendWebhookAttempt(task webhookTask, finalAttempt bool) (re
 	shouldRetry := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
 	if finalAttempt || !shouldRetry {
 		slog.Error("Webhook failed with non-2xx status", "status", resp.StatusCode, "url", task.url, "app_id", task.appID)
-		if d.Debugger.HasSubscribers(task.appID) && d.webhookConfigured(task) {
-			d.Debugger.Notify(task.appID, "webhook_error", "", "", "Webhook failed with non-2xx status", fmt.Sprintf("URL: %s, Status: %d", task.url, resp.StatusCode))
-		}
+		d.notifyWebhookError(task, "Webhook failed with non-2xx status", fmt.Sprintf("URL: %s, Status: %d", task.url, resp.StatusCode))
 	}
 	return shouldRetry, false
 }

@@ -93,46 +93,17 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if payload.SocketID != "" && !socketIDPattern.MatchString(payload.SocketID) {
-		http.Error(w, "Invalid socket_id", http.StatusBadRequest)
-		return
-	}
-
-	if payload.Data == nil {
-		http.Error(w, "Event data is required", http.StatusBadRequest)
-		return
-	}
-	if len(*payload.Data) > core.MaxEventDataBytes {
-		http.Error(w, "Event message over 10k", http.StatusRequestEntityTooLarge)
-		return
-	}
-
-	infoFields, err := parseEventInfo(payload.Info)
+	infoFields, wireData, err := validateEventPayload(appCfg, &payload)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if err := requireSubscriptionCountEnabled(appCfg, infoFields); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	escapedData, err := json.Marshal(payload.Data)
-	if err != nil {
-		http.Error(w, "Invalid data", http.StatusBadRequest)
+		writeRequestError(w, err)
 		return
 	}
 
 	appHub := a.globalHub.GetOrCreateAppHub(appID)
 	for _, channel := range channels {
-		appHub.PublishToChannel(channel, payload.Name, escapedData, *payload.Data, payload.SocketID)
+		a.publishEvent(appHub, appID, channel, &payload, wireData)
 	}
-
 	metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
-
-	for _, channel := range channels {
-		a.globalHub.Debugger.Notify(appID, "api_message", payload.SocketID, channel, payload.Name, *payload.Data)
-	}
 
 	slog.Debug("Broadcasted event via REST API",
 		"app_id", appID,
@@ -182,53 +153,26 @@ func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID st
 			http.Error(w, "Invalid event name", http.StatusBadRequest)
 			return
 		}
-		if event.Channel == "" || len(event.Channels) > 0 {
+		if event.Channel == "" || len(event.Channels) > 0 || !core.IsValidPublishChannelName(event.Channel) {
 			http.Error(w, "Invalid channels", http.StatusBadRequest)
-			return
-		}
-		if !core.IsValidPublishChannelName(event.Channel) {
-			http.Error(w, "Invalid channels", http.StatusBadRequest)
-			return
-		}
-		if event.SocketID != "" && !socketIDPattern.MatchString(event.SocketID) {
-			http.Error(w, "Invalid socket_id", http.StatusBadRequest)
-			return
-		}
-		if event.Data == nil {
-			http.Error(w, "Event data is required", http.StatusBadRequest)
-			return
-		}
-		if len(*event.Data) > core.MaxEventDataBytes {
-			http.Error(w, "Event message over 10k", http.StatusRequestEntityTooLarge)
 			return
 		}
 
-		fields, err := parseEventInfo(event.Info)
+		fields, wireData, err := validateEventPayload(appCfg, event)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if err := requireSubscriptionCountEnabled(appCfg, fields); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeRequestError(w, err)
 			return
 		}
 		results[i].fields = fields
 		hasInfo = hasInfo || len(fields) > 0
-
-		wireData, err := json.Marshal(event.Data)
-		if err != nil {
-			http.Error(w, "Invalid data", http.StatusBadRequest)
-			return
-		}
 		results[i].wireData = wireData
 	}
 
 	appHub := a.globalHub.GetOrCreateAppHub(appID)
 	for i := range payload.Batch {
 		event := &payload.Batch[i]
-		appHub.PublishToChannel(event.Channel, event.Name, results[i].wireData, *event.Data, event.SocketID)
+		a.publishEvent(appHub, appID, event.Channel, event, results[i].wireData)
 		metrics.RestAPIEventsTotal.WithLabelValues(appID).Inc()
-		a.globalHub.Debugger.Notify(appID, "api_message", event.SocketID, event.Channel, event.Name, *event.Data)
 	}
 
 	if !hasInfo {
@@ -431,10 +375,64 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return body, true
 }
 
+// writeJSON streams the response directly. The dashboard package has its own
+// copy that encodes fully before writing the status.
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+// requestError carries the HTTP status and message for a rejected event.
+type requestError struct {
+	status  int
+	message string
+}
+
+func (e *requestError) Error() string { return e.message }
+
+func writeRequestError(w http.ResponseWriter, err error) {
+	var reqErr *requestError
+	if errors.As(err, &reqErr) {
+		http.Error(w, reqErr.message, reqErr.status)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
+}
+
+// validateEventPayload checks the fields shared by events and batch_events.
+// It returns the parsed info fields and the JSON-encoded wire data.
+func validateEventPayload(appCfg *config.AppConfig, event *TriggerPayload) ([]string, json.RawMessage, error) {
+	if event.SocketID != "" && !socketIDPattern.MatchString(event.SocketID) {
+		return nil, nil, &requestError{http.StatusBadRequest, "Invalid socket_id"}
+	}
+	if event.Data == nil {
+		return nil, nil, &requestError{http.StatusBadRequest, "Event data is required"}
+	}
+	if len(*event.Data) > core.MaxEventDataBytes {
+		return nil, nil, &requestError{http.StatusRequestEntityTooLarge, "Event message over 10k"}
+	}
+
+	fields, err := parseEventInfo(event.Info)
+	if err != nil {
+		return nil, nil, &requestError{http.StatusBadRequest, err.Error()}
+	}
+	if err := requireSubscriptionCountEnabled(appCfg, fields); err != nil {
+		return nil, nil, &requestError{http.StatusBadRequest, err.Error()}
+	}
+
+	wireData, err := json.Marshal(event.Data)
+	if err != nil {
+		return nil, nil, &requestError{http.StatusBadRequest, "Invalid data"}
+	}
+	return fields, wireData, nil
+}
+
+// publishEvent sends one validated event to a channel and reports it to the
+// debug dashboard.
+func (a *API) publishEvent(appHub *core.AppHub, appID, channel string, event *TriggerPayload, wireData json.RawMessage) {
+	appHub.PublishToChannel(channel, event.Name, wireData, *event.Data, event.SocketID)
+	a.globalHub.Debugger.Notify(appID, "api_message", event.SocketID, channel, event.Name, *event.Data)
 }
 
 // payloadFromQuery builds an event payload for POST requests that supply

@@ -70,6 +70,8 @@ func appResponse(app config.AppConfig) map[string]any {
 	}
 }
 
+// writeJSON mirrors api.writeJSON but encodes fully before writing the status
+// so a marshal failure still returns a clean 500 response.
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -121,13 +123,17 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created := s.configManager.GetAppByID(req.AppID)
-	if created == nil {
-		http.Error(w, "Internal error: app was created but could not be read back", http.StatusInternalServerError)
+	s.respondWithApp(w, http.StatusCreated, req.AppID, "created")
+}
+
+// respondWithApp reads the app back after a mutation and writes its response.
+func (s *Server) respondWithApp(w http.ResponseWriter, status int, appID, action string) {
+	app := s.configManager.GetAppByID(appID)
+	if app == nil {
+		http.Error(w, "Internal error: app was "+action+" but could not be read back", http.StatusInternalServerError)
 		return
 	}
-
-	writeJSON(w, http.StatusCreated, appResponse(*created))
+	writeJSON(w, status, appResponse(*app))
 }
 
 type UpdateAppRequest struct {
@@ -160,13 +166,7 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := s.configManager.GetAppByID(req.AppID)
-	if updated == nil {
-		http.Error(w, "Internal error: app was updated but could not be read back", http.StatusInternalServerError)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, appResponse(*updated))
+	s.respondWithApp(w, http.StatusOK, req.AppID, "updated")
 }
 
 func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
