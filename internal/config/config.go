@@ -250,20 +250,6 @@ func cloneConfig(cfg *Config) *Config {
 	return &cloned
 }
 
-func normalizeNonEmptyStrings(values []string) []string {
-	if values == nil {
-		return nil
-	}
-	normalized := make([]string, 0, len(values))
-	for _, value := range values {
-		trimmed := strings.TrimSpace(value)
-		if trimmed != "" {
-			normalized = append(normalized, trimmed)
-		}
-	}
-	return normalized
-}
-
 // validateConfig rejects configurations that would make tenant lookups
 // ambiguous or let a connection authenticate against an empty key.
 func validateConfig(cfg *Config) error {
@@ -316,7 +302,11 @@ func validateConfig(cfg *Config) error {
 
 	for i := range cfg.Apps {
 		app := &cfg.Apps[i]
-		app.AllowedOrigins = normalizeNonEmptyStrings(app.AllowedOrigins)
+		allowedOrigins, err := NormalizeAllowedOrigins(app.AllowedOrigins)
+		if err != nil {
+			return fmt.Errorf("apps[%d]: %w", i, err)
+		}
+		app.AllowedOrigins = allowedOrigins
 		app.Webhooks = normalizeStrings(app.Webhooks)
 
 		if app.AppID == "" {
@@ -557,7 +547,12 @@ func (m *Manager) AddApp(app AppConfig) error {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
 
-	err := m.mutateConfig(false, func(next *Config) error {
+	allowedOrigins, err := NormalizeAllowedOrigins(app.AllowedOrigins)
+	if err != nil {
+		return fmt.Errorf("%w: invalid allowed_origins: %v", ErrAppInvalid, err)
+	}
+
+	err = m.mutateConfig(false, func(next *Config) error {
 		for _, existing := range next.Apps {
 			if existing.AppID == app.AppID {
 				return fmt.Errorf("%w: app with id %q already exists", ErrAppExists, app.AppID)
@@ -567,7 +562,7 @@ func (m *Manager) AddApp(app AppConfig) error {
 			}
 		}
 
-		app.AllowedOrigins = normalizeNonEmptyStrings(app.AllowedOrigins)
+		app.AllowedOrigins = cloneStrings(allowedOrigins)
 		app.Webhooks = cloneStrings(app.Webhooks)
 		next.Apps = append(next.Apps, app)
 		return nil
@@ -589,13 +584,16 @@ func (m *Manager) UpdateApp(appID string, update AppUpdate) error {
 		return fmt.Errorf("%w: max_connections must not be negative", ErrAppInvalid)
 	}
 
-	allowedOrigins := normalizeNonEmptyStrings(update.AllowedOrigins)
+	allowedOrigins, err := NormalizeAllowedOrigins(update.AllowedOrigins)
+	if err != nil {
+		return fmt.Errorf("%w: invalid allowed_origins: %v", ErrAppInvalid, err)
+	}
 	webhooks := normalizeStrings(update.Webhooks)
 	if err := ValidateWebhookURLs(webhooks); err != nil {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
 
-	err := m.mutateConfig(true, func(next *Config) error {
+	err = m.mutateConfig(true, func(next *Config) error {
 		for i := range next.Apps {
 			if next.Apps[i].AppID == appID {
 				if update.ExpectedRevision != "" && next.Apps[i].Revision() != update.ExpectedRevision {

@@ -71,7 +71,7 @@ apps:
     allowed_origins: ["http://localhost:5173"]
 ```
 
-Set `host` to the public base URL you want the dashboard to show as the **Pusher URL**, such as `https://kast.example.com`. Set `allowed_origins` to your frontend's origins; an empty list allows all origins. Add `max_connections` to an app to cap concurrent connections; `0` means unlimited.
+Set `host` to the public base URL you want the dashboard to show as the **Pusher URL**, such as `https://kast.example.com`. Set `allowed_origins` to your frontend's origins; an empty list allows all origins. Each entry must be an origin (`scheme://host[:port]`); trailing slashes and default ports are normalized, and invalid entries are rejected at startup. Add `max_connections` to an app to cap concurrent connections; `0` means unlimited.
 
 ## Broadcasting with Laravel
 

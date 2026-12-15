@@ -216,7 +216,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "channel and event are required", http.StatusBadRequest)
 		return
 	}
-	if !core.IsValidPublishChannelName(req.Channel) || len(req.Event) > 200 {
+	if !core.IsValidPublishChannelName(req.Channel) || !core.IsValidPublishEventName(req.Event) {
 		http.Error(w, "Invalid channel or event name", http.StatusBadRequest)
 		return
 	}

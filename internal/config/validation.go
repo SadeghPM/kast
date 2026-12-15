@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -148,6 +149,97 @@ func ValidateWebhookURLs(webhooks []string) error {
 		}
 	}
 	return nil
+}
+
+// NormalizeAllowedOrigins canonicalizes per-app allowed_origins entries.
+// Browsers serialize an Origin as scheme://host[:port], so accepting paths,
+// credentials, queries or fragments only creates values that can never match
+// a real handshake. Validating here makes such mistakes fail at startup
+// instead of silently blocking every browser connection. "*" is preserved.
+func NormalizeAllowedOrigins(origins []string) ([]string, error) {
+	if origins == nil {
+		return nil, nil
+	}
+
+	normalized := make([]string, 0, len(origins))
+	seen := make(map[string]struct{}, len(origins))
+	for i, raw := range origins {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			return nil, fmt.Errorf("allowed_origins[%d] must not be empty", i)
+		}
+
+		if value != "*" {
+			if strings.EqualFold(value, "null") {
+				// Opaque origins are serialized as the literal "null" by
+				// browsers (sandboxed iframes, file:// documents).
+				value = "null"
+			} else {
+				origin, err := normalizeOrigin(value)
+				if err != nil {
+					return nil, fmt.Errorf("allowed_origins[%d]: %w", i, err)
+				}
+				value = origin
+			}
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		normalized = append(normalized, value)
+	}
+	return normalized, nil
+}
+
+func normalizeOrigin(raw string) (string, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid origin %q: %w", raw, err)
+	}
+	if parsed.Opaque != "" {
+		return "", fmt.Errorf("invalid origin %q", raw)
+	}
+
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("origin %q must use http or https", raw)
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("origin %q must not contain credentials", raw)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery {
+		return "", fmt.Errorf("origin %q must not contain a query or fragment", raw)
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return "", fmt.Errorf("origin %q must not contain a path", raw)
+	}
+
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("origin %q must include a host", raw)
+	}
+	if strings.Contains(host, "*") {
+		return "", fmt.Errorf("origin %q must not contain a wildcard host", raw)
+	}
+
+	port := parsed.Port()
+	if port != "" {
+		number, err := strconv.Atoi(port)
+		if err != nil || number < 1 || number > 65535 {
+			return "", fmt.Errorf("origin %q has an invalid port", raw)
+		}
+		if (scheme == "http" && number == 80) || (scheme == "https" && number == 443) {
+			port = ""
+		}
+	}
+
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port, nil
+	}
+	return scheme + "://" + host, nil
 }
 
 // parseTrustedProxies parses trusted_proxies entries. Each entry may be a

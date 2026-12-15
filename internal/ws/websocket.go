@@ -171,12 +171,13 @@ var wsUpgrader = websocket.Upgrader{
 		if !ok || len(origins) == 0 {
 			return true
 		}
-		origin := r.Header.Get("Origin")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin == "" {
 			return true
 		}
+		origin = strings.TrimSuffix(origin, "/")
 		for _, allowed := range origins {
-			if allowed == "*" || allowed == origin {
+			if allowed == "*" || strings.EqualFold(strings.TrimSuffix(allowed, "/"), origin) {
 				return true
 			}
 		}
@@ -812,6 +813,11 @@ func webhookDataString(raw json.RawMessage) string {
 
 func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 	if !strings.HasPrefix(event.Event, "client-") {
+		// Unknown connection-level events are ignored, but a channel event
+		// with the wrong namespace is an invalid client event.
+		if event.Channel != "" {
+			s.sendError(client, 0, "Client events must be prefixed with client-.")
+		}
 		return
 	}
 
@@ -831,11 +837,13 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 		return
 	}
 
-	if len(event.Event) > 200 {
+	if !core.IsValidClientEventName(event.Event) {
+		s.sendError(client, 0, "Event name is too long.")
 		return
 	}
 	channelName := event.Channel
 	if !core.IsValidChannelName(channelName) {
+		s.sendError(client, 0, "Invalid channel name.")
 		return
 	}
 	if strings.HasPrefix(channelName, "private-encrypted-") {
@@ -845,42 +853,46 @@ func (s *Server) handleClientEvent(client *core.Client, event PusherEvent) {
 
 	isPrivate := strings.HasPrefix(channelName, "private-")
 	isPresence := strings.HasPrefix(channelName, "presence-")
+	if !isPrivate && !isPresence {
+		s.sendError(client, 0, "Client events can only be triggered on private or presence channels.")
+		return
+	}
 
-	if isPrivate || isPresence {
-		member, isSubscribed := client.AppHub.IsSubscribed(client, channelName)
+	member, isSubscribed := client.AppHub.IsSubscribed(client, channelName)
+	if !isSubscribed {
+		s.sendError(client, 0, "Client events require a subscription to the channel.")
+		return
+	}
 
-		if isSubscribed {
-			userID := ""
-			if isPresence && member != nil {
-				userID = member.UserID
-			}
-			dataStr := webhookDataString(event.Data)
-			if len(dataStr) > core.MaxEventDataBytes {
-				s.sendError(client, 0, "Event message over 10k.")
-				return
-			}
-			s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
-			wireData := event.Data
-			if len(event.Data) > 0 {
-				if encoded, err := json.Marshal(dataStr); err == nil {
-					wireData = encoded
-				}
-			}
-			payload := core.MarshalEvent(event.Event, channelName, wireData, userID)
-			metrics.MessagesPublishedTotal.WithLabelValues(client.AppHub.AppID()).Inc()
-			client.AppHub.BroadcastToChannel(channelName, payload, client.SocketID)
-			client.AppHub.DispatchWebhook([]core.WebhookEvent{
-				{
-					Name:     "client_event",
-					Channel:  channelName,
-					Event:    event.Event,
-					Data:     dataStr,
-					SocketID: client.SocketID,
-					UserID:   userID,
-				},
-			})
+	userID := ""
+	if isPresence && member != nil {
+		userID = member.UserID
+	}
+	dataStr := webhookDataString(event.Data)
+	if len(dataStr) > core.MaxEventDataBytes {
+		s.sendError(client, 0, "Event message over 10k.")
+		return
+	}
+	s.globalHub.Debugger.Notify(client.AppHub.AppID(), "client_event", client.SocketID, channelName, event.Event, string(event.Data))
+	wireData := event.Data
+	if len(event.Data) > 0 {
+		if encoded, err := json.Marshal(dataStr); err == nil {
+			wireData = encoded
 		}
 	}
+	payload := core.MarshalEvent(event.Event, channelName, wireData, userID)
+	metrics.MessagesPublishedTotal.WithLabelValues(client.AppHub.AppID()).Inc()
+	client.AppHub.BroadcastToChannel(channelName, payload, client.SocketID)
+	client.AppHub.DispatchWebhook([]core.WebhookEvent{
+		{
+			Name:     "client_event",
+			Channel:  channelName,
+			Event:    event.Event,
+			Data:     dataStr,
+			SocketID: client.SocketID,
+			UserID:   userID,
+		},
+	})
 }
 
 func (s *Server) handleMessage(client *core.Client, message []byte, appKey string) {
@@ -898,6 +910,10 @@ func (s *Server) handleMessage(client *core.Client, message []byte, appKey strin
 	switch event.Event {
 	case "pusher:ping":
 		s.handlePing(client)
+	case "pusher:pong":
+		// Clients may answer an emulated server ping with a pong event. The
+		// server uses WebSocket control frames, but accepting the event keeps
+		// older clients from receiving an unnecessary error.
 	case "pusher:subscribe":
 		s.handleSubscribe(client, event, appKey)
 	case "pusher:unsubscribe":

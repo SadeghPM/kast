@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -381,6 +382,11 @@ func TestHandleEventsValidation(t *testing.T) {
 		{"missing data", []byte(`{"name":"my-event","channel":"my-channel"}`)},
 		{"too many channels", tooManyBody},
 		{"empty channel", []byte(`{"name":"my-event","channel":"","data":"{}"}`)},
+		{"invalid socket_id", []byte(`{"name":"my-event","channel":"my-channel","data":"{}","socket_id":"not-a-socket"}`)},
+		{"reserved pusher event", []byte(`{"name":"pusher:connection_established","channel":"my-channel","data":"{}"}`)},
+		{"reserved pusher_internal event", []byte(`{"name":"pusher_internal:subscription_succeeded","channel":"my-channel","data":"{}"}`)},
+		{"mixed channel and channels", []byte(`{"name":"my-event","channel":"my-channel","channels":["other-channel"],"data":"{}"}`)},
+		{"event name too long", []byte(`{"name":"` + strings.Repeat("a", 201) + `","channel":"my-channel","data":"{}"}`)},
 	}
 
 	for _, tc := range tests {
@@ -391,6 +397,94 @@ func TestHandleEventsValidation(t *testing.T) {
 
 			if rr.Code != http.StatusBadRequest {
 				t.Errorf("Expected status %d, got %d: %s", http.StatusBadRequest, rr.Code, rr.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleEventsEventNameLengthUsesUTF16Units(t *testing.T) {
+	api, hub := newAPITestEnv(t)
+	defer hub.Close()
+
+	tests := []struct {
+		name     string
+		emojis   int
+		wantCode int
+	}{
+		{"at the limit", 100, http.StatusOK},
+		{"over the limit", 101, http.StatusBadRequest},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(
+				`{"name":%q,"channel":"public-event-name","data":"{}"}`,
+				strings.Repeat("😀", tc.emojis),
+			))
+			req := signedRequest(t, http.MethodPost, "/apps/app-1/events", nil, body)
+			rr := httptest.NewRecorder()
+			api.HandleEvents(rr, req, testAppID)
+
+			if rr.Code != tc.wantCode {
+				t.Fatalf("POST /events status = %d, want %d: %s", rr.Code, tc.wantCode, rr.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleBatchEventsEventNameValidation(t *testing.T) {
+	api, hub := newAPITestEnv(t)
+	defer hub.Close()
+
+	tests := []struct {
+		name string
+		body []byte
+	}{
+		{"reserved pusher event", []byte(`{"batch":[{"name":"pusher:connection_established","channel":"public-batch","data":"{}"}]}`)},
+		{"reserved pusher_internal event", []byte(`{"batch":[{"name":"pusher_internal:subscription_succeeded","channel":"public-batch","data":"{}"}]}`)},
+		{"event name too long", []byte(`{"batch":[{"name":"` + strings.Repeat("a", 201) + `","channel":"public-batch","data":"{}"}]}`)},
+		{"mixed channel and channels", []byte(`{"batch":[{"name":"update","channel":"public-batch","channels":["other-batch"],"data":"{}"}]}`)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := signedRequest(t, http.MethodPost, "/apps/app-1/batch_events", nil, tc.body)
+			rr := httptest.NewRecorder()
+			api.HandleBatchEvents(rr, req, testAppID)
+
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("POST /batch_events status = %d, want 400: %s", rr.Code, rr.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleBatchEventsSocketIDValidation(t *testing.T) {
+	api, hub := newAPITestEnv(t)
+	defer hub.Close()
+
+	tests := []struct {
+		name       string
+		socketID   string
+		wantStatus int
+	}{
+		{"valid socket_id", "123.456", http.StatusOK},
+		{"invalid socket_id", "not-a-socket", http.StatusBadRequest},
+		{"missing fractional part", "123", http.StatusBadRequest},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(
+				`{"batch":[{"name":"update","channel":"public-socket","data":"{}","socket_id":%q}]}`,
+				tc.socketID,
+			))
+			req := signedRequest(t, http.MethodPost, "/apps/app-1/batch_events", nil, body)
+			rr := httptest.NewRecorder()
+			api.HandleBatchEvents(rr, req, testAppID)
+
+			if rr.Code != tc.wantStatus {
+				t.Fatalf("POST /batch_events status = %d, want %d: %s", rr.Code, tc.wantStatus, rr.Body.String())
 			}
 		})
 	}

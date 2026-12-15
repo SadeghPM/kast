@@ -375,6 +375,15 @@ func TestDashboardAppsCRUDAndTrigger(t *testing.T) {
 		t.Fatalf("POST /api/trigger status = %d, body = %s", rrTrig.Code, rrTrig.Body.String())
 	}
 
+	rrTrigReserved := doReq(http.MethodPost, "/api/trigger", map[string]any{
+		"app_id":  "app2",
+		"channel": "news",
+		"event":   "pusher:connection_established",
+	})
+	if rrTrigReserved.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/trigger with a reserved event name status = %d, want 400", rrTrigReserved.Code)
+	}
+
 	rrTrigMissing := doReq(http.MethodPost, "/api/trigger", map[string]any{
 		"app_id":  "unknown",
 		"channel": "news",

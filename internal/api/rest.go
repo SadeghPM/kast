@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -32,6 +33,10 @@ const (
 	// maxBatchEvents is the official limit for a batch_events request.
 	maxBatchEvents = 10
 )
+
+// socketIDPattern is the socket ID format used by the Pusher protocol and
+// enforced by the official server SDKs.
+var socketIDPattern = regexp.MustCompile(`^\d+\.\d+$`)
 
 type API struct {
 	globalHub     *core.GlobalHub
@@ -78,7 +83,7 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 		return
 	}
 
-	if payload.Name == "" || len(payload.Name) > 200 {
+	if !core.IsValidPublishEventName(payload.Name) {
 		http.Error(w, "Invalid event name", http.StatusBadRequest)
 		return
 	}
@@ -86,6 +91,10 @@ func (a *API) HandleEvents(w http.ResponseWriter, r *http.Request, appID string)
 	channels, err := normalizeChannels(payload.Channels, payload.Channel)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if payload.SocketID != "" && !socketIDPattern.MatchString(payload.SocketID) {
+		http.Error(w, "Invalid socket_id", http.StatusBadRequest)
 		return
 	}
 
@@ -169,7 +178,7 @@ func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID st
 
 	for i := range payload.Batch {
 		event := &payload.Batch[i]
-		if event.Name == "" || len(event.Name) > 200 {
+		if !core.IsValidPublishEventName(event.Name) {
 			http.Error(w, "Invalid event name", http.StatusBadRequest)
 			return
 		}
@@ -179,6 +188,10 @@ func (a *API) HandleBatchEvents(w http.ResponseWriter, r *http.Request, appID st
 		}
 		if !core.IsValidPublishChannelName(event.Channel) {
 			http.Error(w, "Invalid channels", http.StatusBadRequest)
+			return
+		}
+		if event.SocketID != "" && !socketIDPattern.MatchString(event.SocketID) {
+			http.Error(w, "Invalid socket_id", http.StatusBadRequest)
 			return
 		}
 		if event.Data == nil {
@@ -444,6 +457,11 @@ func payloadFromQuery(r *http.Request) TriggerPayload {
 }
 
 func normalizeChannels(channels []string, channel string) ([]string, error) {
+	if channel != "" && len(channels) > 0 {
+		// The HTTP API documents channel and channels as alternatives.
+		return nil, fmt.Errorf("Invalid channels")
+	}
+
 	seen := make(map[string]struct{}, len(channels)+1)
 	result := make([]string, 0, len(channels)+1)
 	add := func(name string) {

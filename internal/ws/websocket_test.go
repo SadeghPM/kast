@@ -1122,6 +1122,14 @@ func TestWebSocketOriginValidation(t *testing.T) {
 	}
 	ws.Close()
 
+	// Origins are matched case-insensitively and tolerate a trailing slash
+	// from non-browser clients.
+	ws, resp, err = connectWebSocketWithOrigin(ts, appKey1, "HTTPS://EXAMPLE.COM/")
+	if err != nil {
+		t.Fatalf("Expected connection to succeed with a normalized origin, got error: %v", err)
+	}
+	ws.Close()
+
 	// Test app1 with invalid origin
 	_, resp, err = connectWebSocketWithOrigin(ts, appKey1, "http://malicious.com")
 	if err == nil {
@@ -1263,6 +1271,98 @@ func TestSubscribeChannelLimitPerConnection(t *testing.T) {
 	}
 	if !strings.Contains(dataStr, "Too many channels") {
 		t.Errorf("Expected a channel-limit error, got %s", dataStr)
+	}
+}
+
+func TestClientEventRejectionsSendError(t *testing.T) {
+	manager := config.NewManagerFromConfig(&config.Config{
+		Apps: []config.AppConfig{{AppID: "test-app", AppKey: "test-key", AppSecret: "test-secret"}},
+	})
+	hub := core.NewGlobalHub(nil, nil)
+	s := NewServer(hub, manager)
+	appHub := hub.GetOrCreateAppHub("test-app")
+
+	tests := []struct {
+		name  string
+		event PusherEvent
+		want  string
+	}{
+		{
+			name:  "missing client prefix",
+			event: PusherEvent{Event: "typing", Channel: "private-room", Data: json.RawMessage(`{}`)},
+			want:  "prefixed with client-",
+		},
+		{
+			name:  "event name too long",
+			event: PusherEvent{Event: "client-" + strings.Repeat("a", 194), Channel: "private-room", Data: json.RawMessage(`{}`)},
+			want:  "too long",
+		},
+		{
+			name:  "invalid channel name",
+			event: PusherEvent{Event: "client-typing", Channel: "bad channel!", Data: json.RawMessage(`{}`)},
+			want:  "Invalid channel name",
+		},
+		{
+			name:  "public channel",
+			event: PusherEvent{Event: "client-typing", Channel: "public-room", Data: json.RawMessage(`{}`)},
+			want:  "private or presence",
+		},
+		{
+			name:  "unsubscribed private channel",
+			event: PusherEvent{Event: "client-typing", Channel: "private-room", Data: json.RawMessage(`{}`)},
+			want:  "require a subscription",
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := core.NewClient(appHub, nil, fmt.Sprintf("9.%d", i))
+			appHub.RegisterClient(client)
+
+			s.handleClientEvent(client, tc.event)
+
+			select {
+			case frame := <-client.Send:
+				var event struct {
+					Event string          `json:"event"`
+					Data  json.RawMessage `json:"data"`
+				}
+				if err := json.Unmarshal(frame, &event); err != nil {
+					t.Fatalf("Failed to unmarshal error event: %v", err)
+				}
+				if event.Event != "pusher:error" {
+					t.Fatalf("Expected pusher:error, got %q", event.Event)
+				}
+				var dataStr string
+				if err := json.Unmarshal(event.Data, &dataStr); err != nil {
+					t.Fatalf("Failed to unmarshal error data: %v", err)
+				}
+				if !strings.Contains(dataStr, tc.want) {
+					t.Fatalf("Error %q does not contain %q", dataStr, tc.want)
+				}
+			default:
+				t.Fatal("Expected a pusher:error response")
+			}
+		})
+	}
+}
+
+func TestUnknownConnectionEventIsIgnored(t *testing.T) {
+	manager := config.NewManagerFromConfig(&config.Config{
+		Apps: []config.AppConfig{{AppID: "test-app", AppKey: "test-key", AppSecret: "test-secret"}},
+	})
+	hub := core.NewGlobalHub(nil, nil)
+	s := NewServer(hub, manager)
+	appHub := hub.GetOrCreateAppHub("test-app")
+	client := core.NewClient(appHub, nil, "9.0")
+	appHub.RegisterClient(client)
+
+	s.handleClientEvent(client, PusherEvent{Event: "totally-unknown", Data: json.RawMessage(`{"x":1}`)})
+
+	select {
+	case frame := <-client.Send:
+		t.Fatalf("Expected no response for a connection-level unknown event, got %s", frame)
+	default:
 	}
 }
 

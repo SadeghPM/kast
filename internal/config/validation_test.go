@@ -58,6 +58,56 @@ func TestValidateAdminToken(t *testing.T) {
 	}
 }
 
+func TestNormalizeAllowedOrigins(t *testing.T) {
+	tests := []struct {
+		name    string
+		origins []string
+		want    []string
+		wantErr bool
+	}{
+		{"nil", nil, nil, false},
+		{"wildcard", []string{"*"}, []string{"*"}, false},
+		{"opaque origin", []string{"null"}, []string{"null"}, false},
+		{"trailing slash and case", []string{" HTTPS://Example.COM:443/ "}, []string{"https://example.com"}, false},
+		{"default http port", []string{"http://localhost:80"}, []string{"http://localhost"}, false},
+		{"explicit port", []string{"http://localhost:3000"}, []string{"http://localhost:3000"}, false},
+		{"ipv6", []string{"http://[::1]:3000/"}, []string{"http://[::1]:3000"}, false},
+		{"duplicates", []string{"https://example.com", "https://EXAMPLE.com/"}, []string{"https://example.com"}, false},
+		{"empty entry", []string{""}, nil, true},
+		{"unsupported scheme", []string{"ftp://example.com"}, nil, true},
+		{"path", []string{"https://example.com/app"}, nil, true},
+		{"query", []string{"https://example.com?x=1"}, nil, true},
+		{"fragment", []string{"https://example.com#top"}, nil, true},
+		{"credentials", []string{"https://user:pass@example.com"}, nil, true},
+		{"missing host", []string{"https:///app"}, nil, true},
+		{"wildcard host", []string{"https://*.example.com"}, nil, true},
+		{"invalid port", []string{"https://example.com:70000"}, nil, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeAllowedOrigins(tc.origins)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Expected %v to be rejected, got %v", tc.origins, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeAllowedOrigins(%v) failed: %v", tc.origins, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("NormalizeAllowedOrigins(%v) = %v, want %v", tc.origins, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("NormalizeAllowedOrigins(%v) = %v, want %v", tc.origins, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestNewManagerRejectsUnsafeConfig(t *testing.T) {
 	tests := []struct {
 		name string
@@ -87,6 +137,10 @@ func TestNewManagerRejectsUnsafeConfig(t *testing.T) {
 			name: "negative max connections",
 			data: "apps:\n  - app_id: good-app\n    app_key: k\n    app_secret: s\n    max_connections: -1\n",
 		},
+		{
+			name: "invalid allowed origin",
+			data: "apps:\n  - app_id: good-app\n    app_key: k\n    app_secret: s\n    allowed_origins: [\"https://example.com/path\"]\n",
+		},
 	}
 
 	for _, tc := range tests {
@@ -111,6 +165,7 @@ apps:
     app_key: k
     app_secret: s
     webhooks: [" https://1.1.1.1/hook "]
+    allowed_origins: [" HTTPS://Example.COM:443/ "]
 `
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
@@ -130,6 +185,9 @@ apps:
 	}
 	if got := cfg.TrustedProxies[0]; got != "127.0.0.1" {
 		t.Errorf("trusted proxy was not trimmed: %q", got)
+	}
+	if got := cfg.Apps[0].AllowedOrigins[0]; got != "https://example.com" {
+		t.Errorf("allowed origin was not normalized: %q", got)
 	}
 	if !cfg.IsTrustedProxy(net.ParseIP("192.0.2.7")) {
 		t.Error("Expected 192.0.2.7 to be recognized as a trusted proxy")
