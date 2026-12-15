@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -49,6 +50,58 @@ func TestClientRefusesPrivateDestinations(t *testing.T) {
 			t.Errorf("Expected dial to %s to be refused", addr)
 		}
 	}
+}
+
+func TestClientAllowsConfiguredWebhookDestinations(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	d := NewDispatcher(config.NewManagerFromConfig(&config.Config{
+		WebhookAllowlist: []string{"127.0.0.1", "localhost"},
+	}), core.NoopDebugNotifier{})
+	transport, ok := d.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Unexpected transport type %T", d.client.Transport)
+	}
+
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Failed to split test server address: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		conn, err := transport.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+		if err != nil {
+			t.Errorf("Expected allowlisted dial to %s to succeed, got %v", host, err)
+			continue
+		}
+		conn.Close()
+	}
+}
+
+func TestClientAllowsLoopbackWhenOptedIn(t *testing.T) {
+	previous := config.AllowLoopbackWebhooks
+	config.AllowLoopbackWebhooks = true
+	t.Cleanup(func() { config.AllowLoopbackWebhooks = previous })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	d := NewDispatcher(config.NewManagerFromConfig(&config.Config{}), core.NoopDebugNotifier{})
+	transport, ok := d.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Unexpected transport type %T", d.client.Transport)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := transport.DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Expected loopback dial with -allow-local-webhooks to succeed, got %v", err)
+	}
+	conn.Close()
 }
 
 type recordingDebugger struct {

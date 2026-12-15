@@ -129,9 +129,13 @@ type Config struct {
 	AdminToken string `yaml:"admin_token"`
 	// TrustedProxies lists IPs or CIDRs whose X-Forwarded-For header may be
 	// trusted when determining the client address for auth rate limiting.
-	TrustedProxies []string    `yaml:"trusted_proxies"`
-	Debug          bool        `yaml:"debug"`
-	Apps           []AppConfig `yaml:"apps"`
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// WebhookAllowlist permits webhook delivery to destinations that the
+	// default SSRF policy blocks. Entries are exact hostnames or IP/CIDR
+	// ranges.
+	WebhookAllowlist []string    `yaml:"webhook_allowlist"`
+	Debug            bool        `yaml:"debug"`
+	Apps             []AppConfig `yaml:"apps"`
 
 	// trustedProxyNets is the compiled form of TrustedProxies. It is populated
 	// when the config is loaded or validated and is never serialized.
@@ -246,6 +250,7 @@ func cloneConfig(cfg *Config) *Config {
 	}
 	cloned := *cfg
 	cloned.TrustedProxies = cloneStrings(cfg.TrustedProxies)
+	cloned.WebhookAllowlist = cloneStrings(cfg.WebhookAllowlist)
 	cloned.Apps = cloneApps(cfg.Apps)
 	return &cloned
 }
@@ -297,6 +302,16 @@ func validateConfig(cfg *Config) error {
 	}
 	cfg.trustedProxyNets = trustedProxies
 
+	webhookAllowlist, err := NormalizeWebhookAllowlist(cfg.WebhookAllowlist)
+	if err != nil {
+		return err
+	}
+	cfg.WebhookAllowlist = webhookAllowlist
+	webhookPolicy, err := NewWebhookPolicy(webhookAllowlist, AllowLoopbackWebhooks)
+	if err != nil {
+		return err
+	}
+
 	seenIDs := make(map[string]struct{}, len(cfg.Apps))
 	seenKeys := make(map[string]struct{}, len(cfg.Apps))
 
@@ -317,7 +332,7 @@ func validateConfig(cfg *Config) error {
 		if !IsValidSlug(app.AppID) {
 			return fmt.Errorf("apps[%d]: app_id %q must be a valid slug (lowercase letters, digits, hyphens, underscores, 2-64 chars)", i, app.AppID)
 		}
-		if err := ValidateWebhookURLs(app.Webhooks); err != nil {
+		if err := ValidateWebhookURLsWithPolicy(app.Webhooks, webhookPolicy); err != nil {
 			return fmt.Errorf("app %q: %w", app.AppID, err)
 		}
 		if !appKeyRegex.MatchString(app.AppKey) || isExampleCredential(app.AppKey) {
@@ -466,6 +481,19 @@ func (m *Manager) GetAppByKey(appKey string) *AppConfig {
 	return m.appsByKey[appKey]
 }
 
+// WebhookPolicy returns the destination policy for the current configuration.
+// The webhook dispatcher calls this at dial time so a reload immediately
+// updates the allowlist for new deliveries.
+func (m *Manager) WebhookPolicy() (WebhookPolicy, error) {
+	m.mu.RLock()
+	var allowlist []string
+	if m.config != nil {
+		allowlist = cloneStrings(m.config.WebhookAllowlist)
+	}
+	m.mu.RUnlock()
+	return NewWebhookPolicy(allowlist, AllowLoopbackWebhooks)
+}
+
 // AcquireApp keeps the authenticated app generation active until release.
 // Callers should finish reading request bodies before acquiring it.
 func (m *Manager) AcquireApp(snapshot *AppConfig) (release func(), ok bool) {
@@ -543,7 +571,11 @@ func (m *Manager) AddApp(app AppConfig) error {
 
 	app.Webhooks = normalizeStrings(app.Webhooks)
 
-	if err := ValidateWebhookURLs(app.Webhooks); err != nil {
+	webhookPolicy, err := m.WebhookPolicy()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrAppInvalid, err)
+	}
+	if err := ValidateWebhookURLsWithPolicy(app.Webhooks, webhookPolicy); err != nil {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
 
@@ -589,7 +621,11 @@ func (m *Manager) UpdateApp(appID string, update AppUpdate) error {
 		return fmt.Errorf("%w: invalid allowed_origins: %v", ErrAppInvalid, err)
 	}
 	webhooks := normalizeStrings(update.Webhooks)
-	if err := ValidateWebhookURLs(webhooks); err != nil {
+	webhookPolicy, err := m.WebhookPolicy()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrAppInvalid, err)
+	}
+	if err := ValidateWebhookURLsWithPolicy(webhooks, webhookPolicy); err != nil {
 		return fmt.Errorf("%w: invalid webhooks: %v", ErrAppInvalid, err)
 	}
 

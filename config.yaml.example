@@ -7,6 +7,9 @@ host: "https://pusher.example.com"
 admin_token: "REPLACE_WITH_A_LONG_RANDOM_TOKEN"
 # Only needed when the dashboard is behind a reverse proxy you control.
 # trusted_proxies: ["127.0.0.1/32", "::1/128"]
+# Webhooks may only target public addresses by default. Add exact hostnames
+# or IP/CIDR ranges here to permit internal destinations.
+# webhook_allowlist: ["172.16.0.0/12", "laravel"]
 debug: false
 apps:
   - app_id: "my-app-id-1"

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -886,5 +887,41 @@ func TestDeleteDoesNotRetireAppWhenConfigHasChangedOnDisk(t *testing.T) {
 	onDisk, err := os.ReadFile(file)
 	if err != nil || string(onDisk) != edited {
 		t.Fatalf("external edit was not preserved: %v", err)
+	}
+}
+
+func TestManagerPersistsWebhookAllowlist(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	data := `
+webhook_allowlist: ["10.0.0.0/8"]
+apps:
+  - app_id: "test-app"
+    app_key: "key1"
+    app_secret: "secret1"
+`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	manager, err := NewManager(file)
+	if err != nil {
+		t.Fatalf("Failed to create manager: %v", err)
+	}
+	if err := manager.UpdateApp("test-app", AppUpdate{
+		Webhooks: []string{"http://10.1.2.3/hook"},
+	}); err != nil {
+		t.Fatalf("Expected an allowlisted webhook to be saved, got %v", err)
+	}
+
+	reloaded, err := NewManager(file)
+	if err != nil {
+		t.Fatalf("Failed to reload config: %v", err)
+	}
+	if got, want := reloaded.GetConfig().WebhookAllowlist, []string{"10.0.0.0/8"}; !slices.Equal(got, want) {
+		t.Fatalf("WebhookAllowlist = %v, want %v", got, want)
+	}
+	app := reloaded.GetAppByID("test-app")
+	if app == nil || len(app.Webhooks) != 1 || app.Webhooks[0] != "http://10.1.2.3/hook" {
+		t.Fatalf("Unexpected reloaded app: %+v", app)
 	}
 }

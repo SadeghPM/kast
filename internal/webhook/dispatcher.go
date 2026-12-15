@@ -90,7 +90,7 @@ func NewDispatcher(manager *config.Manager, debugger core.DebugNotifier) *Dispat
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Dispatcher{
 		configManager:  manager,
-		client:         newSafeClient(),
+		client:         newSafeClientForManager(manager),
 		Debugger:       debugger,
 		retryBaseDelay: 200 * time.Millisecond,
 		ctx:            ctx,
@@ -99,17 +99,32 @@ func NewDispatcher(manager *config.Manager, debugger core.DebugNotifier) *Dispat
 	}
 }
 
-// newSafeClient builds an HTTP client that cannot be used for blind SSRF:
-// redirects are not followed, and every dial re-resolves the destination and
-// refuses addresses in loopback/private/link-local ranges. Resolving again at
-// dial time (instead of trusting config validation) also defeats DNS rebinding.
+// newSafeClient builds a client with the default webhook policy. It is kept
+// for callers that only need the built-in blocked ranges.
 func newSafeClient() *http.Client {
+	return newSafeClientForManager(nil)
+}
+
+// newSafeClientForManager builds an HTTP client that cannot be used for blind
+// SSRF: redirects are not followed, and every dial re-resolves the destination
+// and applies the configured webhook policy. Only addresses that are public or
+// explicitly allowed by webhook_allowlist/-allow-local-webhooks are dialed.
+// Resolving again at dial time (instead of trusting config validation) also
+// defeats DNS rebinding.
+func newSafeClientForManager(manager *config.Manager) *http.Client {
 	dialer := &net.Dialer{Timeout: 2 * time.Second}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
+			}
+			policy, err := config.NewWebhookPolicy(nil, config.AllowLoopbackWebhooks)
+			if manager != nil {
+				policy, err = manager.WebhookPolicy()
+			}
+			if err != nil {
+				return nil, fmt.Errorf("invalid webhook_allowlist: %w", err)
 			}
 			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 			if err != nil {
@@ -119,8 +134,8 @@ func newSafeClient() *http.Client {
 				return nil, fmt.Errorf("no addresses for %q", host)
 			}
 			for _, ip := range ips {
-				if config.IsBlockedIP(ip.IP) {
-					return nil, fmt.Errorf("webhook destination %q resolves to a disallowed address", host)
+				if policy.IsBlocked(host, ip.IP) {
+					return nil, fmt.Errorf("webhook destination %q resolves to a disallowed address; add it to webhook_allowlist to permit it", host)
 				}
 			}
 			// Dialing a resolved IP keeps the original hostname for TLS SNI

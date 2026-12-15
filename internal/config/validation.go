@@ -1,19 +1,19 @@
 package config
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 )
 
-// blockedNetworks lists IP ranges that webhook destinations must never use.
-// Besides RFC1918 space it covers loopback, link-local, CGNAT, multicast,
-// documentation and otherwise reserved ranges so a webhook cannot be used to
-// reach the server itself, the host metadata service, or internal services.
+// blockedNetworks lists IP ranges that webhook destinations must not use
+// unless an operator explicitly opts them in through webhook_allowlist or the
+// loopback flag. Besides RFC1918 space it covers loopback, link-local, CGNAT,
+// multicast, documentation and otherwise reserved ranges so a webhook cannot
+// be used to reach the server itself, the host metadata service, or internal
+// services by default.
 var blockedNetworks = mustParseCIDRs([]string{
 	// IPv4
 	"0.0.0.0/8",
@@ -61,17 +61,167 @@ func mustParseCIDRs(entries []string) []*net.IPNet {
 	return networks
 }
 
+// AllowLoopbackWebhooks is a process-wide opt-in for webhook delivery to
+// loopback destinations. It is set from the -allow-local-webhooks flag.
 var AllowLoopbackWebhooks bool
 
-func IsBlockedIP(ip net.IP) bool {
+// WebhookPolicy decides which webhook destinations are allowed. The zero
+// value blocks every private/special IP; build one with NewWebhookPolicy.
+type WebhookPolicy struct {
+	allowLoopback bool
+	hosts         map[string]struct{}
+	networks      []*net.IPNet
+}
+
+// NormalizeWebhookAllowlist canonicalizes opt-in webhook destinations.
+// Entries are exact hostnames (for example "laravel" or "hooks.internal") or
+// IP addresses/CIDRs (for example "10.0.0.0/8"). Duplicates are removed.
+//
+// Hostname entries trust every address the name resolves to; prefer CIDR
+// entries when the destination address range is known.
+func NormalizeWebhookAllowlist(entries []string) ([]string, error) {
+	if entries == nil {
+		return nil, nil
+	}
+
+	normalized := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for i, raw := range entries {
+		value, err := normalizeWebhookAllowEntry(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("webhook_allowlist[%d]: %w", i, err)
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		normalized = append(normalized, value)
+	}
+	return normalized, nil
+}
+
+func normalizeWebhookAllowEntry(entry string) (string, error) {
+	if entry == "" {
+		return "", fmt.Errorf("entry must not be empty")
+	}
+	if strings.Contains(entry, "://") {
+		return "", fmt.Errorf("entry %q must be a hostname or IP/CIDR, not a URL", entry)
+	}
+
+	// Accept bracketed IPv6 literals for convenience; CIDR entries are
+	// written without brackets.
+	candidate := entry
+	if strings.HasPrefix(candidate, "[") && strings.HasSuffix(candidate, "]") {
+		candidate = candidate[1 : len(candidate)-1]
+	}
+
+	if strings.Contains(candidate, "/") {
+		_, network, err := net.ParseCIDR(candidate)
+		if err != nil {
+			return "", fmt.Errorf("invalid CIDR %q", entry)
+		}
+		ones, _ := network.Mask.Size()
+		if ones == 0 {
+			return "", fmt.Errorf("CIDR %q would allow every address", entry)
+		}
+		return network.String(), nil
+	}
+
+	if ip := net.ParseIP(candidate); ip != nil {
+		return ip.String(), nil
+	}
+
+	host := strings.ToLower(strings.TrimSuffix(entry, "."))
+	if !isValidWebhookAllowHost(host) {
+		return "", fmt.Errorf("invalid hostname %q; use an exact hostname or an IP/CIDR", entry)
+	}
+	return host, nil
+}
+
+func isValidWebhookAllowHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// NewWebhookPolicy builds the destination policy for a configuration.
+// allowLoopback is the process-wide -allow-local-webhooks opt-in.
+func NewWebhookPolicy(allowlist []string, allowLoopback bool) (WebhookPolicy, error) {
+	normalized, err := NormalizeWebhookAllowlist(allowlist)
+	if err != nil {
+		return WebhookPolicy{}, err
+	}
+
+	policy := WebhookPolicy{
+		allowLoopback: allowLoopback,
+		hosts:         make(map[string]struct{}),
+	}
+	for _, entry := range normalized {
+		if strings.Contains(entry, "/") {
+			_, network, err := net.ParseCIDR(entry)
+			if err != nil {
+				return WebhookPolicy{}, fmt.Errorf("invalid CIDR %q", entry)
+			}
+			policy.networks = append(policy.networks, network)
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			policy.networks = append(policy.networks, ipHostNetwork(ip))
+			continue
+		}
+		policy.hosts[entry] = struct{}{}
+	}
+	return policy, nil
+}
+
+func ipHostNetwork(ip net.IP) *net.IPNet {
+	if v4 := ip.To4(); v4 != nil {
+		mask := net.CIDRMask(32, 32)
+		return &net.IPNet{IP: v4.Mask(mask), Mask: mask}
+	}
+	mask := net.CIDRMask(128, 128)
+	return &net.IPNet{IP: ip.Mask(mask), Mask: mask}
+}
+
+// IsBlocked reports whether host/ip is a destination the policy refuses.
+// host may be empty when only an IP literal is available. The allowlist and
+// loopback opt-in are checked before the built-in blocked ranges so an
+// operator can explicitly permit an internal destination.
+func (p WebhookPolicy) IsBlocked(host string, ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if AllowLoopbackWebhooks && ip.IsLoopback() {
+
+	if _, ok := p.hosts[normalizeWebhookHost(host)]; ok {
 		return false
 	}
+
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
+	}
+	for _, network := range p.networks {
+		if network.Contains(ip) {
+			return false
+		}
+	}
+	if p.allowLoopback && ip.IsLoopback() {
+		return false
 	}
 	for _, network := range blockedNetworks {
 		if network.Contains(ip) {
@@ -81,10 +231,32 @@ func IsBlockedIP(ip net.IP) bool {
 	return false
 }
 
-// ValidateWebhookURL rejects URLs that cannot safely be used as webhook
-// destinations. It allows http(s) only, forbids embedded credentials and
-// local hostnames, and refuses addresses in private/special IP ranges.
-func ValidateWebhookURL(raw string) error {
+// IsBlockedIP reports whether ip is blocked by the default webhook policy
+// (no allowlist, process-wide loopback opt-in).
+func IsBlockedIP(ip net.IP) bool {
+	return WebhookPolicy{allowLoopback: AllowLoopbackWebhooks}.IsBlocked("", ip)
+}
+
+func normalizeWebhookHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+}
+
+func isLocalhostHostname(host string) bool {
+	return host == "localhost" || strings.HasSuffix(host, ".localhost")
+}
+
+func isLocalWebhookHostname(host string) bool {
+	return isLocalhostHostname(host) ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal")
+}
+
+// ValidateURL rejects webhook URLs that cannot safely be used. It performs
+// only static checks: DNS names are not resolved here because a transient or
+// private DNS answer must not invalidate the whole configuration. The
+// dispatcher applies IsBlocked to every resolved address at dial time, which
+// also defeats DNS rebinding between the two checks.
+func (p WebhookPolicy) ValidateURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return fmt.Errorf("webhook URL must not be empty")
@@ -108,43 +280,54 @@ func ValidateWebhookURL(raw string) error {
 		return fmt.Errorf("webhook URL %q must include a host", raw)
 	}
 
-	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
-	if lowerHost == "localhost" ||
-		strings.HasSuffix(lowerHost, ".localhost") ||
-		strings.HasSuffix(lowerHost, ".local") ||
-		strings.HasSuffix(lowerHost, ".internal") {
-		return fmt.Errorf("webhook URL %q uses a local hostname", raw)
-	}
-
+	lowerHost := normalizeWebhookHost(host)
 	if ip := net.ParseIP(host); ip != nil {
-		if IsBlockedIP(ip) {
-			return fmt.Errorf("webhook URL %q targets a disallowed IP address", raw)
+		if p.IsBlocked(lowerHost, ip) {
+			return fmt.Errorf("webhook URL %q targets a disallowed IP address; add it to webhook_allowlist to permit it", raw)
 		}
 		return nil
 	}
 
-	// For DNS names, reject the URL when resolution succeeds and any answer is
-	// in a blocked range. A resolution failure is not fatal here: the
-	// dispatcher resolves again at dial time and refuses blocked addresses,
-	// which also protects against DNS rebinding between the two lookups.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
+	if _, ok := p.hosts[lowerHost]; ok {
 		return nil
 	}
-	for _, addr := range addrs {
-		if IsBlockedIP(addr.IP) {
-			return fmt.Errorf("webhook URL %q resolves to a disallowed IP address", raw)
-		}
+	if p.allowLoopback && isLocalhostHostname(lowerHost) {
+		return nil
 	}
+	if isLocalWebhookHostname(lowerHost) {
+		return fmt.Errorf("webhook URL %q uses a local hostname; add it to webhook_allowlist to permit it", raw)
+	}
+
+	// DNS names are checked again, and authoritatively, at dial time.
 	return nil
 }
 
-// ValidateWebhookURLs validates every configured webhook URL.
+// ValidateWebhookURL validates a URL using the default policy and the
+// process-wide loopback opt-in.
+func ValidateWebhookURL(raw string) error {
+	policy, err := NewWebhookPolicy(nil, AllowLoopbackWebhooks)
+	if err != nil {
+		return err
+	}
+	return policy.ValidateURL(raw)
+}
+
+// ValidateWebhookURLs validates every configured webhook URL using the
+// default policy. Use ValidateWebhookURLsWithPolicy when a webhook_allowlist
+// is configured.
 func ValidateWebhookURLs(webhooks []string) error {
+	policy, err := NewWebhookPolicy(nil, AllowLoopbackWebhooks)
+	if err != nil {
+		return err
+	}
+	return ValidateWebhookURLsWithPolicy(webhooks, policy)
+}
+
+// ValidateWebhookURLsWithPolicy validates every configured webhook URL with
+// the supplied destination policy.
+func ValidateWebhookURLsWithPolicy(webhooks []string, policy WebhookPolicy) error {
 	for i, webhook := range webhooks {
-		if err := ValidateWebhookURL(webhook); err != nil {
+		if err := policy.ValidateURL(webhook); err != nil {
 			return fmt.Errorf("webhooks[%d]: %w", i, err)
 		}
 	}

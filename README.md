@@ -64,6 +64,7 @@ dashboard_port: "5174"
 metrics_port: "9601"
 host: "http://localhost:6001"
 admin_token: "REPLACE_WITH_A_RANDOM_TOKEN"
+# webhook_allowlist: ["172.16.0.0/12", "laravel"]
 apps:
   - app_id: "my-app"
     app_key: "REPLACE_WITH_A_RANDOM_KEY"
@@ -72,6 +73,8 @@ apps:
 ```
 
 Set `host` to the public base URL you want the dashboard to show as the **Pusher URL**, such as `https://kast.example.com`. Set `allowed_origins` to your frontend's origins; an empty list allows all origins. Each entry must be an origin (`scheme://host[:port]`); trailing slashes and default ports are normalized, and invalid entries are rejected at startup. Add `max_connections` to an app to cap concurrent connections; `0` means unlimited.
+
+Webhooks may only target public addresses by default. To deliver to a receiver on a private network, list its exact hostname or IP/CIDR range in the top-level `webhook_allowlist` (for example `["10.0.0.0/8", "laravel"]`). Hostname entries trust whatever addresses the name resolves to, so prefer a CIDR when the destination range is fixed. `-allow-local-webhooks` is a shortcut that permits loopback destinations, including `localhost`. Config validation does not resolve DNS; the dispatcher resolves the destination and re-applies the policy when it delivers the webhook.
 
 ## Broadcasting with Laravel
 

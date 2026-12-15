@@ -196,7 +196,7 @@ func watchConfig(ctx context.Context, configPath string, manager *config.Manager
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to the YAML configuration file")
-	allowLocalWebhooks := flag.Bool("allow-local-webhooks", false, "allow webhook delivery to loopback addresses")
+	allowLocalWebhooks := flag.Bool("allow-local-webhooks", false, "allow webhook delivery to loopback destinations, including localhost")
 	dashboardBind := flag.String("dashboard-bind", "127.0.0.1", "address to bind the dashboard listener")
 	metricsBind := flag.String("metrics-bind", "127.0.0.1", "address to bind the metrics listener")
 	checkConfig := flag.Bool("check-config", false, "validate the configuration and print the three listener ports")
